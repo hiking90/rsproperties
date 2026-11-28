@@ -33,6 +33,9 @@ export RUSTFLAGS="-C instrument-coverage"
 # LLVM_PROFILE_FILE specifies the pattern for the raw coverage data files
 # %p creates a file per process, and %m adds a unique hash per module
 export LLVM_PROFILE_FILE="target/coverage/profraws/coverage-%p-%m.profraw"
+# Test binaries must land under target/debug, where grcov looks, even when the
+# user's cargo config sets build.build-dir elsewhere
+export CARGO_BUILD_BUILD_DIR="$PWD/target"
 
 # Create directories for coverage data and report
 echo "Creating coverage directories..."
@@ -69,6 +72,7 @@ echo "You might need to adjust grcov arguments (e.g., --ignore patterns) for you
 unset CARGO_INCREMENTAL
 unset RUSTFLAGS
 unset LLVM_PROFILE_FILE
+unset CARGO_BUILD_BUILD_DIR
 
 rm -rf ./target/debug/*
 
