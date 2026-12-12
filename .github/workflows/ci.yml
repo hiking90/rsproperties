@@ -216,10 +216,12 @@ jobs:
     - name: Run security audit
       run: cargo audit
 
+    # Report only: a new upstream release must not fail unrelated PRs.
+    # Dependabot opens the update PRs.
     - name: Check for outdated dependencies
       run: |
         cargo install cargo-outdated || echo "cargo-outdated already installed"
-        cargo outdated --exit-code 1
+        cargo outdated
 
   android:
     name: Android Build
