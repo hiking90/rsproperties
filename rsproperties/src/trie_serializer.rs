@@ -160,91 +160,70 @@ impl TrieSerializer {
 
         // Counts are bounded by trie input size (≤ a few thousand entries per
         // pixel build), well below u32::MAX.
-        self.arena
-            .get_object::<TrieNodeData>(trie_offset)?
-            .num_prefixes = sorted_prefix_matches.len() as u32;
-
-        let prefix_entries_array_offset = self
-            .arena
-            .allocate_uint32_array(sorted_prefix_matches.len())?;
-        self.arena
-            .get_object::<TrieNodeData>(trie_offset)?
-            .prefix_entries = prefix_entries_array_offset;
-
-        // Write the entries first, then stamp the offset array in one
-        // pass — the per-element `uint32_array(...)?[i]` form re-validated
-        // and re-sliced the whole array on every iteration.
-        let prefix_offsets = sorted_prefix_matches
-            .iter()
-            .map(|e| self.write_property_entry(e))
-            .collect::<Result<Vec<u32>>>()?;
-        self.arena
-            .uint32_array(prefix_entries_array_offset as usize, prefix_offsets.len())?
-            .copy_from_slice(&prefix_offsets);
+        let num_prefixes = sorted_prefix_matches.len() as u32;
+        let prefix_entries = self.write_offset_array(sorted_prefix_matches.into_iter(), |s, e| {
+            s.write_property_entry(e)
+        })?;
 
         // Sort exact matches alphabetically
         let mut sorted_exact_matches: Vec<_> = builder_node.exact_matches.iter().collect();
         sorted_exact_matches.sort_by(|a, b| a.name.cmp(&b.name));
 
-        self.arena
-            .get_object::<TrieNodeData>(trie_offset)?
-            .num_exact_matches = sorted_exact_matches.len() as u32;
-        let exact_match_entries_array_offset = self
-            .arena
-            .allocate_uint32_array(sorted_exact_matches.len())?;
-        self.arena
-            .get_object::<TrieNodeData>(trie_offset)?
-            .exact_match_entries = exact_match_entries_array_offset;
-
-        let exact_offsets = sorted_exact_matches
-            .iter()
-            .map(|e| self.write_property_entry(e))
-            .collect::<Result<Vec<u32>>>()?;
-        self.arena
-            .uint32_array(
-                exact_match_entries_array_offset as usize,
-                exact_offsets.len(),
-            )?
-            .copy_from_slice(&exact_offsets);
+        let num_exact_matches = sorted_exact_matches.len() as u32;
+        let exact_match_entries = self
+            .write_offset_array(sorted_exact_matches.into_iter(), |s, e| {
+                s.write_property_entry(e)
+            })?;
 
         // Sort children alphabetically
         let mut sorted_children: Vec<_> = builder_node.children.values().collect();
         sorted_children.sort_by(|a, b| a.property_entry.name.cmp(&b.property_entry.name));
 
-        self.arena
-            .get_object::<TrieNodeData>(trie_offset)?
-            .num_child_nodes = sorted_children.len() as u32;
-        let children_offset_array_offset =
-            self.arena.allocate_uint32_array(sorted_children.len())?;
-        self.arena
-            .get_object::<TrieNodeData>(trie_offset)?
-            .child_nodes = children_offset_array_offset;
+        let num_child_nodes = sorted_children.len() as u32;
+        let child_nodes = self.write_offset_array(sorted_children.into_iter(), |s, child| {
+            s.write_trie_node(child, depth + 1)
+        })?;
 
-        let child_offsets = sorted_children
-            .iter()
-            .map(|child| self.write_trie_node(child, depth + 1))
-            .collect::<Result<Vec<u32>>>()?;
-        self.arena
-            .uint32_array(children_offset_array_offset as usize, child_offsets.len())?
-            .copy_from_slice(&child_offsets);
+        let node = self.arena.get_object::<TrieNodeData>(trie_offset)?;
+        node.num_prefixes = num_prefixes;
+        node.prefix_entries = prefix_entries;
+        node.num_exact_matches = num_exact_matches;
+        node.exact_match_entries = exact_match_entries;
+        node.num_child_nodes = num_child_nodes;
+        node.child_nodes = child_nodes;
 
         // Fits u32 by `allocate_data`'s construction-time bound.
         Ok(trie_offset as u32)
     }
 
-    fn serialize_strings(&mut self, strings: &BTreeSet<Rc<str>>) -> Result<()> {
-        self.arena.allocate_and_write_uint32(strings.len() as u32)?;
-        let n = strings.len();
-        let offset_array_offset = self.arena.allocate_uint32_array(n)?;
-
-        let offsets = strings
-            .iter()
-            .map(|s| self.arena.allocate_and_write_string(s))
+    /// Allocates a `u32` offset array for `items`, writes each item with
+    /// `write`, then fills the array with the offsets `write` returned;
+    /// returns the array's offset. The array is allocated before any item,
+    /// as the serialized layout puts it.
+    ///
+    /// The items are written first and the array stamped in one pass: the
+    /// per-element `uint32_array(...)?[i]` form re-validated and re-sliced
+    /// the whole array on every iteration.
+    fn write_offset_array<T>(
+        &mut self,
+        items: impl ExactSizeIterator<Item = T>,
+        mut write: impl FnMut(&mut Self, T) -> Result<u32>,
+    ) -> Result<u32> {
+        let array_offset = self.arena.allocate_uint32_array(items.len())?;
+        let offsets = items
+            .map(|item| write(self, item))
             .collect::<Result<Vec<u32>>>()?;
         self.arena
-            .uint32_array(offset_array_offset as usize, n)?
+            .uint32_array(array_offset as usize, offsets.len())?
             .copy_from_slice(&offsets);
+        Ok(array_offset)
+    }
 
+    fn serialize_strings(&mut self, strings: &BTreeSet<Rc<str>>) -> Result<()> {
+        self.arena.allocate_and_write_uint32(strings.len() as u32)?;
+        self.write_offset_array(strings.iter(), |s, string| {
+            s.arena.allocate_and_write_string(string)
+        })?;
         Ok(())
     }
 
