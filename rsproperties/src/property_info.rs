@@ -392,12 +392,13 @@ fn read_value_atomic<'a>(
     &buf[..len]
 }
 
-/// Byte-wise atomic write. Truncates to `PROP_VALUE_MAX - 1`, then writes a
+/// Byte-wise atomic write into a non-empty `slot` (an entry's value slot or
+/// the area's backup slot). Truncates to `slot.len() - 1`, then writes a
 /// NUL terminator. Caller is responsible for the surrounding seqlock fences
 /// (Release stores on `serial`).
 #[cfg(feature = "builder")]
-fn write_value_atomic(slot: &[AtomicU8; PROP_VALUE_MAX], bytes: &[u8]) {
-    let copy_len = bytes.len().min(PROP_VALUE_MAX - 1);
+pub(crate) fn write_value_atomic(slot: &[AtomicU8], bytes: &[u8]) {
+    let copy_len = bytes.len().min(slot.len() - 1);
     for (i, &b) in bytes[..copy_len].iter().enumerate() {
         slot[i].store(b, Ordering::Relaxed);
     }

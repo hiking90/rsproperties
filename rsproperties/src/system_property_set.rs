@@ -336,15 +336,16 @@ impl ServiceConnection {
         // the regular service socket if connection fails. Connect itself is
         // the only check that does not race the open (`fs::metadata` would).
         let sockets = Sockets::of(route);
-        let stream = connect_with_timeout(&sockets.first, SERVICE_IO_TIMEOUT).or_else(
-            |first_err| match &sockets.fallback {
-                Some(fallback) => {
-                    sockets.log_fallback(&first_err, fallback);
-                    connect_with_timeout(fallback, SERVICE_IO_TIMEOUT)
+        let stream =
+            connect_with_timeout(&sockets.first, SERVICE_IO_TIMEOUT).or_else(|first_err| {
+                match &sockets.fallback {
+                    Some(fallback) => {
+                        sockets.log_fallback(&first_err, fallback);
+                        connect_with_timeout(fallback, SERVICE_IO_TIMEOUT)
+                    }
+                    None => Err(first_err),
                 }
-                None => Err(first_err),
-            },
-        )?;
+            })?;
 
         // Failure to arm the timeouts would silently drop the no-hang
         // guarantee, so it is an error rather than a `let _ =`.

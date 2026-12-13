@@ -29,8 +29,8 @@ use tokio::net::UnixStream;
 use tokio::time::timeout;
 
 use super::{
-    connect_timed_out, early_eof, finish, map_timeout_err, prepare, send_nosignal,
-    send_timed_out, write_zero, Reply, SetRequest, Sockets, SERVICE_IO_TIMEOUT, V1_CLOSE_WAIT,
+    connect_timed_out, early_eof, finish, map_timeout_err, prepare, send_nosignal, send_timed_out,
+    write_zero, Reply, SetRequest, Sockets, SERVICE_IO_TIMEOUT, V1_CLOSE_WAIT,
 };
 use crate::errors::*;
 

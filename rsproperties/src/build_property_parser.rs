@@ -666,7 +666,7 @@ mod tests {
     #[test]
     fn test_load_properties_from_file() {
         let tmp = TempDir::new("rsprops_fixture_test");
-        let file = crate::test_support::copy_android_fixture("system_build.prop", &tmp.0);
+        let file = crate::test_support::copy_android_fixture("system_build.prop", tmp.path());
         let mut properties = HashMap::new();
         load(&file, &mut properties);
         assert_eq!(
@@ -689,23 +689,7 @@ mod tests {
     /// Removes the directory when dropped, so a failing assert doesn't
     /// leave temp litter behind.
     #[cfg(not(target_os = "android"))]
-    struct TempDir(PathBuf);
-
-    #[cfg(not(target_os = "android"))]
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("{label}_{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    #[cfg(not(target_os = "android"))]
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).ok();
-        }
-    }
+    use crate::test_support::FixtureDir as TempDir;
 
     /// `File::create` with mode 0644: under a umask such as 002 a plain
     /// `File::create` leaves the group-write bit, and the loader skips such
@@ -732,7 +716,7 @@ mod tests {
     fn test_trim_is_c_isspace_only() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_trim_test");
-        let path = tmp.0.join("trim.prop");
+        let path = tmp.path().join("trim.prop");
         {
             let mut f = create_prop(&path).unwrap();
             writeln!(f, "ro.nbsp.value=foo\u{a0}").unwrap();
@@ -772,7 +756,7 @@ mod tests {
     fn test_symlinked_prop_file_is_refused() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_symlink_test");
-        let dir = &tmp.0;
+        let dir = tmp.path();
         let target = dir.join("target.prop");
         writeln!(create_prop(&target).unwrap(), "from.target=1").unwrap();
         let link = dir.join("link.prop");
@@ -809,7 +793,7 @@ mod tests {
         use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new("rsprops_writable_test");
-        let dir = &tmp.0;
+        let dir = tmp.path();
         let set_mode = |path: &Path, mode: u32| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
         };
@@ -858,7 +842,7 @@ mod tests {
     fn test_import_recursion_and_expansion() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_import_test");
-        let dir = &tmp.0;
+        let dir = tmp.path();
 
         let imported = dir.join("imported.prop");
         writeln!(create_prop(&imported).unwrap(), "from.import=1").unwrap();
@@ -888,7 +872,7 @@ mod tests {
     fn test_duplicate_import_reapplies_last_wins() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_lastwins_test");
-        let dir = &tmp.0;
+        let dir = tmp.path();
 
         let overlay = dir.join("overlay.prop");
         writeln!(create_prop(&overlay).unwrap(), "key=from_overlay").unwrap();
@@ -917,7 +901,7 @@ mod tests {
     fn test_accept_is_called_per_entry_before_the_map_changes() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_accept_test");
-        let dir = &tmp.0;
+        let dir = tmp.path();
 
         let imported = dir.join("imported.prop");
         writeln!(
@@ -1024,7 +1008,7 @@ mod tests {
     fn test_values_are_expanded_before_the_checks() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_value_expansion_test");
-        let root = tmp.0.join("root.prop");
+        let root = tmp.path().join("root.prop");
         writeln!(
             create_prop(&root).unwrap(),
             "debug.rsp.plain=abc\n\
@@ -1111,7 +1095,7 @@ mod tests {
     fn test_chained_expansion_stops_at_the_line_bound() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_expansion_bound_test");
-        let root = tmp.0.join("root.prop");
+        let root = tmp.path().join("root.prop");
         let seed = "a".repeat(MAX_LINE_LEN / 2 + 1);
         {
             let mut f = create_prop(&root).unwrap();
@@ -1136,8 +1120,8 @@ mod tests {
     fn test_expanded_values_are_bounded_per_pass() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_expansion_budget_test");
-        let root = tmp.0.join("root.prop");
-        let child = tmp.0.join("child.prop");
+        let root = tmp.path().join("root.prop");
+        let child = tmp.path().join("child.prop");
         let seed = "a".repeat(MAX_LINE_LEN - 100);
         let fit = MAX_EXPANDED_BYTES / seed.len();
         // The root's expansions use part of the budget, so the child
@@ -1180,7 +1164,7 @@ mod tests {
     fn test_import_with_filter() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_import_filter_test");
-        let dir = &tmp.0;
+        let dir = tmp.path();
 
         let vendor = dir.join("vendor.prop");
         writeln!(
@@ -1232,7 +1216,7 @@ mod tests {
     fn test_import_cycle_is_cut() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_cycle_test");
-        let dir = &tmp.0;
+        let dir = tmp.path();
 
         let a = dir.join("a.prop");
         let b = dir.join("b.prop");
@@ -1253,7 +1237,7 @@ mod tests {
     fn test_filtered_reimport_of_ancestor_is_applied() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_filtered_reimport_test");
-        let dir = &tmp.0;
+        let dir = tmp.path();
 
         let a = dir.join("a.prop");
         let b = dir.join("b.prop");

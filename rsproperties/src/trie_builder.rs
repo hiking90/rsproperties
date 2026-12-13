@@ -93,7 +93,6 @@ fn add_entry(
 }
 
 impl TrieBuilderNode {
-
     fn context(&self) -> Option<&str> {
         self.property_entry.context.as_deref()
     }

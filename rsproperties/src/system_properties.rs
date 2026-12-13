@@ -817,11 +817,16 @@ impl SystemProperties {
     where
         F: FnMut(PropertyIndex) -> Result<()>,
     {
+        // One buffer for every area: `entry_offsets_at` refills it.
+        let mut offsets = Vec::new();
         for context_index in 0..self.contexts.context_count() {
-            let Some(offsets) = self.contexts.entry_offsets_at(context_index)? else {
+            if !self
+                .contexts
+                .entry_offsets_at(context_index, &mut offsets)?
+            {
                 continue;
-            };
-            for property_index in offsets {
+            }
+            for &property_index in &offsets {
                 f(PropertyIndex {
                     context_index,
                     property_index,

@@ -161,9 +161,10 @@ impl TrieSerializer {
         // Counts are bounded by trie input size (≤ a few thousand entries per
         // pixel build), well below u32::MAX.
         let num_prefixes = sorted_prefix_matches.len() as u32;
-        let prefix_entries = self.write_offset_array(sorted_prefix_matches.into_iter(), |s, e| {
-            s.write_property_entry(e)
-        })?;
+        let prefix_entries = self
+            .write_offset_array(sorted_prefix_matches.into_iter(), |s, e| {
+                s.write_property_entry(e)
+            })?;
 
         // Sort exact matches alphabetically
         let mut sorted_exact_matches: Vec<_> = builder_node.exact_matches.iter().collect();

@@ -484,10 +484,9 @@ impl AreaWriterLock {
                 value.extend_from_slice(label.as_bytes());
                 value.push(0);
                 let name = crate::property_area::XATTR_NAME_SELINUX;
-                fs::fsetxattr(&file, name, &value, fs::XattrFlags::empty())
-                    .context_with_location(format!(
-                        "Failed to set SELinux label {label:?} on {tmp:?}"
-                    ))?;
+                fs::fsetxattr(&file, name, &value, fs::XattrFlags::empty()).context_with_location(
+                    format!("Failed to set SELinux label {label:?} on {tmp:?}"),
+                )?;
             }
             if in_place {
                 return Ok(());
@@ -840,30 +839,33 @@ impl ContextsSerialized {
         self.context_nodes.len() as u32
     }
 
-    /// Entry offsets of context `context_index`'s area
-    /// (`PropertyAreaMap::entry_offsets`), collected under the node's read
-    /// lock, which is released before this returns. `Ok(None)` for a slot
-    /// skipped as corrupt at init and for an area that cannot be opened —
-    /// bionic `ContextsSerialized::ForEach` skips an area whose
+    /// Puts the entry offsets of context `context_index`'s area into
+    /// `entries` (`PropertyAreaMap::entry_offsets`), collected under the
+    /// node's read lock, which is released before this returns. `Ok(false)`
+    /// (and `entries` not read) for a slot skipped as corrupt at init and
+    /// for an area that cannot be opened — bionic
+    /// `ContextsSerialized::ForEach` skips an area whose
     /// `CheckAccessAndOpen` fails (on Android, typically an SELinux denial).
     pub(crate) fn entry_offsets_at(
         &self,
         context_index: u32,
-    ) -> Result<Option<Vec<crate::property_area::EntryOffset>>> {
+        entries: &mut Vec<crate::property_area::EntryOffset>,
+    ) -> Result<bool> {
         let Some(Some(node)) = self.context_nodes.get(context_index as usize) else {
-            return Ok(None);
+            return Ok(false);
         };
         // A denied area is tried once per instance, like bionic
         // (`ContextNode::property_area_for_foreach`).
         let guard = match node.property_area_for_foreach() {
             Ok(Some(guard)) => guard,
-            Ok(None) => return Ok(None),
+            Ok(None) => return Ok(false),
             Err(e) => {
                 debug!("foreach: skipping context {context_index}: {e}");
-                return Ok(None);
+                return Ok(false);
             }
         };
-        guard.property_area().entry_offsets().map(Some)
+        guard.property_area().entry_offsets(entries)?;
+        Ok(true)
     }
 
     #[cfg(feature = "builder")]

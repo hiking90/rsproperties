@@ -484,9 +484,7 @@ impl<'a> PropertyInfoArea<'a> {
         // corrupt value can't overflow (a debug-build panic on 32-bit).
         let array_offset = (table_offset as usize)
             .checked_add(size_of::<u32>())
-            .ok_or_else(|| {
-                Error::FileValidation(format!("{field} overflow: {table_offset}"))
-            })?;
+            .ok_or_else(|| Error::FileValidation(format!("{field} overflow: {table_offset}")))?;
         let slice = self.u32_slice_from(array_offset, count)?;
         let value = slice.get(index).ok_or_else(|| {
             Error::FileValidation(format!(

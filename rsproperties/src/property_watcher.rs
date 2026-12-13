@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::errors::*;
 use crate::property_info::DIRTY_FLAG as DIRTY;
 use crate::system_properties::{wait_forever, Deadline, PropertyIndex, SystemProperties};
-use crate::wait_step::{creation, drive, Step, Wait, WaitOn, WaitStep};
+use crate::wait_step::{creation, drive, waiting_for, Step, Wait, WaitOn, WaitStep};
 
 /// The property a watcher has read.
 #[derive(Clone, Copy)]
@@ -223,10 +223,7 @@ impl WaitStep for ChangeWait<'_, '_> {
             });
         };
         let index = seen.index;
-        let mut word = watcher
-            .props
-            .serial_word(index)
-            .with_context_location(|| format!("waiting for property {:?}", watcher.name))?;
+        let mut word = waiting_for(watcher.props.serial_word(index), Some(&watcher.name))?;
         if word != *old {
             // The dirty serial of an update to the value already reported:
             // a read would copy that value again from the backup slot.

@@ -1017,11 +1017,13 @@ impl PropertyAreaMap {
         }
     }
 
-    /// Offsets of every entry in this area, in bionic
-    /// `prop_area::foreach_property` order: for each node, its `left`
-    /// subtree, its `prop` entry, its `children` subtree, then its `right`
-    /// subtree. Links are loaded like `find` loads them \[R-OFF\](2), and
-    /// each entry offset is checked with `to_object` before it is returned.
+    /// Replaces the contents of `entries` with the offsets of every entry
+    /// in this area, in bionic `prop_area::foreach_property` order: for
+    /// each node, its `left` subtree, its `prop` entry, its `children`
+    /// subtree, then its `right` subtree. Links are loaded like `find`
+    /// loads them \[R-OFF\](2), and each entry offset is checked with
+    /// `to_object` before it is added. The caller passes one buffer for
+    /// every area of a walk, so a `foreach` does not allocate per area.
     ///
     /// An explicit stack instead of bionic's recursion: a corrupt file can
     /// link nodes into a cycle or a chain as deep as the area, and
@@ -1031,14 +1033,14 @@ impl PropertyAreaMap {
     /// `Error::FileValidation`, which also bounds the stack (each visit
     /// pushes at most four steps). bionic stops the area's walk silently
     /// on a bad offset instead.
-    pub(crate) fn entry_offsets(&self) -> Result<Vec<EntryOffset>> {
+    pub(crate) fn entry_offsets(&self, entries: &mut Vec<EntryOffset>) -> Result<()> {
         enum Step {
             Node(NodeOffset),
             Entry(EntryOffset),
         }
         let max_nodes = self.pa_data_size() / mem::size_of::<PropertyTrieNode>();
         let mut visited = 0usize;
-        let mut entries = Vec::new();
+        entries.clear();
         let mut stack = vec![Step::Node(ROOT)];
         while let Some(step) = stack.pop() {
             match step {
@@ -1070,7 +1072,7 @@ impl PropertyAreaMap {
                 }
             }
         }
-        Ok(entries)
+        Ok(())
     }
 
     // Add the property information with the given name and value.
@@ -1104,10 +1106,7 @@ impl PropertyAreaMap {
 
         let mut current = ROOT;
         for subname in name.split('.') {
-            let children_offset = self
-                .mmap
-                .to_object(current, DATA_OFFSET)?
-                .children_offset();
+            let children_offset = self.mmap.to_object(current, DATA_OFFSET)?.children_offset();
             let root_offset = match children_offset {
                 Some(children_offset) => children_offset,
                 None => {
@@ -1119,10 +1118,7 @@ impl PropertyAreaMap {
             current = self.add_prop_trie_node(root_offset, subname)?;
         }
 
-        let prop_offset = self
-            .mmap
-            .to_object(current, DATA_OFFSET)?
-            .prop_offset();
+        let prop_offset = self.mmap.to_object(current, DATA_OFFSET)?.prop_offset();
 
         if prop_offset.is_none() {
             let entry = self.new_prop_info(name, value)?;
@@ -1152,9 +1148,7 @@ impl PropertyAreaMap {
                 reserved - 1
             )));
         }
-        let src = self
-            .mmap
-            .atomic_data(BACKUP_SLOT, DATA_OFFSET, dst.len())?;
+        let src = self.mmap.atomic_data(BACKUP_SLOT, DATA_OFFSET, dst.len())?;
         for (d, s) in dst.iter_mut().zip(src) {
             *d = s.load(Ordering::Relaxed);
         }
@@ -1251,13 +1245,9 @@ impl PropertyAreaMap {
         // may snapshot the slot while we rewrite it (their seqlock re-check
         // discards the torn copy, but the accesses themselves must be
         // atomic to be well-defined).
-        let dst = self
-            .mmap
-            .atomic_data(BACKUP_SLOT, DATA_OFFSET, total_len)?;
-        for (slot, &b) in dst.iter().zip(value) {
-            slot.store(b, Ordering::Relaxed);
-        }
-        dst[value.len()].store(0, Ordering::Relaxed);
+        let dst = self.mmap.atomic_data(BACKUP_SLOT, DATA_OFFSET, total_len)?;
+        // `dst` is `value.len() + 1` long, so nothing is truncated.
+        crate::property_info::write_value_atomic(dst, value);
         Ok(())
     }
 
@@ -1265,39 +1255,26 @@ impl PropertyAreaMap {
     // It uses trie offset to avoid the life time issue of the current trie node.
     #[cfg(feature = "builder")]
     fn add_prop_trie_node(&mut self, trie_offset: NodeOffset, name: &str) -> Result<NodeOffset> {
-        let name_bytes = name.as_bytes();
-        let mut current_offset = trie_offset;
-        // Same cycle bound as `find_prop_trie_node`: the builder normally
-        // walks only its own freshly-built file, but a corrupt link chain
-        // must fail instead of hanging the writer.
-        let max_steps = self.pa_data_size() / mem::size_of::<PropertyTrieNode>();
-        for _ in 0..=max_steps {
-            let current_node = self.mmap.to_object(current_offset, DATA_OFFSET)?;
-            let node_name = self.trie_node_name(current_offset, current_node.namelen as usize)?;
-            let ordering = cmp_prop_name(name_bytes, node_name.to_bytes());
-            let child_offset = match ordering {
-                std::cmp::Ordering::Less => current_node.left_offset(),
-                std::cmp::Ordering::Greater => current_node.right_offset(),
-                std::cmp::Ordering::Equal => return Ok(current_offset),
-            };
-            if let Some(child_offset) = child_offset {
-                current_offset = child_offset;
-                continue;
-            }
-            // Empty slot — allocate the new node, then re-borrow to store the
-            // link (Release) before returning.
-            let node = self.new_prop_trie_node(name)?;
-            let current_node = self.mmap.to_object(current_offset, DATA_OFFSET)?;
-            let link = match ordering {
-                std::cmp::Ordering::Less => &current_node.left,
-                std::cmp::Ordering::Greater => &current_node.right,
-                std::cmp::Ordering::Equal => unreachable!(),
-            };
-            return Ok(node.link(link));
+        // The builder normally walks only its own freshly-built file, but a
+        // corrupt link chain must fail instead of hanging the writer.
+        let (offset, ordering) = self.search_siblings(
+            trie_offset,
+            name,
+            "Trie node cycle detected while adding (corrupt property area)",
+        )?;
+        if ordering == std::cmp::Ordering::Equal {
+            return Ok(offset);
         }
-        Err(Error::FileValidation(
-            "Trie node cycle detected while adding (corrupt property area)".into(),
-        ))
+        // Empty slot under `offset` — allocate the new node, then re-borrow
+        // to store the link (Release) before returning.
+        let node = self.new_prop_trie_node(name)?;
+        let parent = self.mmap.to_object(offset, DATA_OFFSET)?;
+        let link = if ordering == std::cmp::Ordering::Less {
+            &parent.left
+        } else {
+            &parent.right
+        };
+        Ok(node.link(link))
     }
 
     /// Reads the NUL-terminated name that trails the trie node at
@@ -1318,10 +1295,7 @@ impl PropertyAreaMap {
         // node this writer just linked); its bytes were written once while
         // fresh [SM2](b). A corrupt in-bounds `namelen` that stretches into
         // a mutable slot is [SM5].
-        let bytes = unsafe {
-            self.mmap
-                .data(name_offset.get(), DATA_OFFSET, len_with_nul)
-        }?;
+        let bytes = unsafe { self.mmap.data(name_offset.get(), DATA_OFFSET, len_with_nul) }?;
         CStr::from_bytes_until_nul(bytes).map_err(|e| {
             Error::FileValidation(format!(
                 "Trie node name at offset {name_offset} missing NUL terminator: {e}"
@@ -1336,28 +1310,47 @@ impl PropertyAreaMap {
         trie_offset: NodeOffset,
         name: &str,
     ) -> Result<Option<NodeOffset>> {
+        let (offset, ordering) = self.search_siblings(
+            trie_offset,
+            name,
+            "Trie node cycle detected (corrupt property area)",
+        )?;
+        Ok((ordering == std::cmp::Ordering::Equal).then_some(offset))
+    }
+
+    /// Walks the sibling BST at `trie_offset` toward the segment `name`.
+    /// Returns `(node, Equal)` for the node named `name`, otherwise the
+    /// last node visited and the side (`Less`: left, `Greater`: right)
+    /// where `name` would be linked under it.
+    ///
+    /// A corrupt file can link BST nodes into a cycle; a distinct-node walk
+    /// can visit at most as many nodes as fit in the data region, so
+    /// exceeding that proves a loop — it fails with `cycle_message` instead
+    /// of spinning.
+    fn search_siblings(
+        &self,
+        trie_offset: NodeOffset,
+        name: &str,
+        cycle_message: &str,
+    ) -> Result<(NodeOffset, std::cmp::Ordering)> {
         let name_bytes = name.as_bytes();
         let mut current_offset = trie_offset;
-        // A corrupt file can link BST nodes into a cycle; a distinct-node
-        // walk can visit at most as many nodes as fit in the data region,
-        // so exceeding that proves a loop — fail instead of spinning.
         let max_steps = self.pa_data_size() / mem::size_of::<PropertyTrieNode>();
         for _ in 0..=max_steps {
             let current = self.mmap.to_object(current_offset, DATA_OFFSET)?;
             let node_name = self.trie_node_name(current_offset, current.namelen as usize)?;
-            let next_offset = match cmp_prop_name(name_bytes, node_name.to_bytes()) {
+            let ordering = cmp_prop_name(name_bytes, node_name.to_bytes());
+            let next_offset = match ordering {
                 std::cmp::Ordering::Less => current.left_offset(),
                 std::cmp::Ordering::Greater => current.right_offset(),
-                std::cmp::Ordering::Equal => return Ok(Some(current_offset)),
+                std::cmp::Ordering::Equal => None,
             };
             match next_offset {
                 Some(next_offset) => current_offset = next_offset,
-                None => return Ok(None),
+                None => return Ok((current_offset, ordering)),
             }
         }
-        Err(Error::FileValidation(
-            "Trie node cycle detected (corrupt property area)".into(),
-        ))
+        Err(Error::FileValidation(cycle_message.into()))
     }
 
     #[cfg(feature = "builder")]
@@ -1392,11 +1385,15 @@ impl PropertyAreaMap {
         if u64::from(new_offset) > self.pa_data_size() as u64 {
             error!(
                 "Property area full: new_offset={} > pa_data_size={}",
-                new_offset, self.pa_data_size()
+                new_offset,
+                self.pa_data_size()
             );
             return Err(Error::AreaFull(format!(
                 "property area full: {} + {} = {} > {}",
-                offset, aligned_u32, new_offset, self.pa_data_size()
+                offset,
+                aligned_u32,
+                new_offset,
+                self.pa_data_size()
             )));
         }
 
@@ -1448,20 +1445,15 @@ impl PropertyAreaMap {
         unsafe { self.mmap.data_mut(start, DATA_OFFSET, len) }
     }
 
-    /// Writes the NUL-terminated `name` into the `len + 1` bytes trailing
-    /// the `header_size`-byte object of the fresh allocation `obj`. Goes
-    /// through the mmap base pointer so the write carries whole-mapping
-    /// provenance instead of escaping an object reference.
+    /// Writes `s` and a NUL into the `s.len() + 1` bytes at byte `at` of
+    /// the fresh allocation `obj` (a name trailing its object, or a long
+    /// value). Goes through the mmap base pointer so the write carries
+    /// whole-mapping provenance instead of escaping an object reference.
     #[cfg(feature = "builder")]
-    fn write_trailing_name<K>(
-        &mut self,
-        obj: &Fresh<K>,
-        header_size: usize,
-        name: &str,
-    ) -> Result<()> {
-        let dst = self.fresh_bytes_mut(obj, header_size, name.len() + 1)?;
-        dst[..name.len()].copy_from_slice(name.as_bytes());
-        dst[name.len()] = 0;
+    fn write_cstr<K>(&mut self, obj: &Fresh<K>, at: usize, s: &str) -> Result<()> {
+        let dst = self.fresh_bytes_mut(obj, at, s.len() + 1)?;
+        dst[..s.len()].copy_from_slice(s.as_bytes());
+        dst[s.len()] = 0;
         Ok(())
     }
 
@@ -1474,7 +1466,7 @@ impl PropertyAreaMap {
             mem::size_of::<PropertyTrieNode>() + name.len() + 1,
         )?;
         self.fresh_object_mut(&node)?.init_header(name.len() as u32);
-        self.write_trailing_name(&node, mem::size_of::<PropertyTrieNode>(), name)?;
+        self.write_cstr(&node, mem::size_of::<PropertyTrieNode>(), name)?;
         Ok(node)
     }
 
@@ -1492,10 +1484,7 @@ impl PropertyAreaMap {
         // bytes while the serial recorded a length of 92.
         if value.len() >= crate::wire::PROP_VALUE_MAX {
             let long = self.allocate_obj::<WriteOnceStr>(value.len() + 1)?;
-
-            let target = self.fresh_bytes_mut(&long, 0, value.len() + 1)?;
-            target[0..value.len()].copy_from_slice(value.as_bytes());
-            target[value.len()] = 0; // Add null terminator
+            self.write_cstr(&long, 0, value)?;
 
             // `allocate_obj` offsets grow monotonically, so this cannot
             // fail — but the invariant lives in another function, so keep
@@ -1509,7 +1498,7 @@ impl PropertyAreaMap {
         } else {
             self.fresh_object_mut(&entry)?.init_with_value(value);
         };
-        self.write_trailing_name(&entry, mem::size_of::<PropertyInfo>(), name)?;
+        self.write_cstr(&entry, mem::size_of::<PropertyInfo>(), name)?;
 
         Ok(entry)
     }
@@ -1599,10 +1588,7 @@ impl PropertyAreaMap {
         }
         // [R-OFF](3): the only `long_value` call, after the name check.
         let value_offset = pi_offset.long_value(rel)?;
-        Ok(self
-            .mmap
-            .cstr_at(value_offset, DATA_OFFSET)?
-            .to_bytes())
+        Ok(self.mmap.cstr_at(value_offset, DATA_OFFSET)?.to_bytes())
     }
 }
 
@@ -2034,8 +2020,7 @@ mod tests {
             .atomic_data(BACKUP_SLOT, DATA_OFFSET, slot)
             .is_ok());
         assert!(matches!(
-            area.mmap
-                .atomic_data(BACKUP_SLOT, DATA_OFFSET, slot + 1),
+            area.mmap.atomic_data(BACKUP_SLOT, DATA_OFFSET, slot + 1),
             Err(Error::InvalidArgument(_))
         ));
     }
