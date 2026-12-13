@@ -1935,33 +1935,12 @@ mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
 
-    /// Unique scratch dir under `temp_dir()`, removed on drop.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            static SEQ: AtomicU32 = AtomicU32::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "rsprops_area_{tag}_{}_{}",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_support::FixtureDir;
 
     #[test]
     fn test_new_rw_publishes_by_rename() {
-        let tmp = TempDir::new("rename");
-        let path = tmp.0.join("ctx");
+        let tmp = FixtureDir::new("rsprops_area_rename");
+        let path = tmp.path().join("ctx");
 
         let mut first = PropertyAreaMap::new_rw(&path, None).unwrap();
         first.add("a.b", "1").unwrap();
@@ -1986,8 +1965,8 @@ mod tests {
 
     #[test]
     fn find_empty_segment_is_not_found() {
-        let tmp = TempDir::new("empty_seg");
-        let mut area = PropertyAreaMap::new_rw(&tmp.0.join("ctx"), None).unwrap();
+        let tmp = FixtureDir::new("rsprops_area_empty_seg");
+        let mut area = PropertyAreaMap::new_rw(&tmp.path().join("ctx"), None).unwrap();
         area.add("a.b", "1").unwrap();
         for name in ["", "a.", ".a", "a..b"] {
             assert!(
@@ -1999,9 +1978,9 @@ mod tests {
 
     #[test]
     fn fresh_token_from_other_map_is_rejected() {
-        let tmp = TempDir::new("fresh");
-        let mut a = PropertyAreaMap::new_rw(&tmp.0.join("a"), None).unwrap();
-        let mut b = PropertyAreaMap::new_rw(&tmp.0.join("b"), None).unwrap();
+        let tmp = FixtureDir::new("rsprops_area_fresh");
+        let mut a = PropertyAreaMap::new_rw(&tmp.path().join("a"), None).unwrap();
+        let mut b = PropertyAreaMap::new_rw(&tmp.path().join("b"), None).unwrap();
         let token = a.allocate_obj(mem::size_of::<PropertyTrieNode>()).unwrap();
         assert!(b.fresh_object_mut::<PropertyTrieNode>(&token).is_err());
         assert!(b.fresh_bytes_mut(&token, 0, 1).is_err());
@@ -2015,8 +1994,8 @@ mod tests {
     /// allocated object.
     #[test]
     fn atomic_data_stays_in_backup_slot() {
-        let tmp = TempDir::new("slot");
-        let area = PropertyAreaMap::new_rw(&tmp.0.join("ctx"), None).unwrap();
+        let tmp = FixtureDir::new("rsprops_area_slot");
+        let area = PropertyAreaMap::new_rw(&tmp.path().join("ctx"), None).unwrap();
         let slot = BACKUP_SLOT_LEN;
         assert!(area
             .mmap
@@ -2059,8 +2038,8 @@ mod tests {
             return;
         }
         rustix::process::umask(fs::Mode::from_raw_mode(0o077));
-        let tmp = TempDir::new("mode");
-        let path = tmp.0.join("ctx");
+        let tmp = FixtureDir::new("rsprops_area_mode");
+        let path = tmp.path().join("ctx");
         let _area = PropertyAreaMap::new_rw(&path, None).unwrap();
         let mode = std::fs::metadata(&path).unwrap().mode() & 0o7777;
         assert_eq!(mode, 0o444, "mode {mode:o}");
@@ -2070,8 +2049,8 @@ mod tests {
     /// checked; `ro.` names still get a LONG entry.
     #[test]
     fn add_rejects_long_non_ro_value() {
-        let tmp = TempDir::new("longval");
-        let mut area = PropertyAreaMap::new_rw(&tmp.0.join("ctx"), None).unwrap();
+        let tmp = FixtureDir::new("rsprops_area_longval");
+        let mut area = PropertyAreaMap::new_rw(&tmp.path().join("ctx"), None).unwrap();
         let long = "v".repeat(crate::wire::PROP_VALUE_MAX);
         assert!(matches!(
             area.add("test.long", &long),
@@ -2086,8 +2065,8 @@ mod tests {
     /// \[R-UNION\], whatever its caller checked.
     #[test]
     fn apply_write_refuses_ro_entry() {
-        let tmp = TempDir::new("ro_write");
-        let mut area = PropertyAreaMap::new_rw(&tmp.0.join("ctx"), None).unwrap();
+        let tmp = FixtureDir::new("rsprops_area_ro_write");
+        let mut area = PropertyAreaMap::new_rw(&tmp.path().join("ctx"), None).unwrap();
         let long = "v".repeat(crate::wire::PROP_VALUE_MAX);
         area.add("ro.long", &long).unwrap();
         let (_, off) = area.find("ro.long").unwrap().unwrap();
@@ -2121,8 +2100,8 @@ mod tests {
     /// offset \[R-UNION\].
     #[test]
     fn long_lookup_refuses_non_ro_entry() {
-        let tmp = TempDir::new("long_non_ro");
-        let mut area = PropertyAreaMap::new_rw(&tmp.0.join("ctx"), None).unwrap();
+        let tmp = FixtureDir::new("rsprops_area_long_non_ro");
+        let mut area = PropertyAreaMap::new_rw(&tmp.path().join("ctx"), None).unwrap();
         area.add("debug.x", &"v".repeat(64)).unwrap();
         let (pi, off) = area.find("debug.x").unwrap().unwrap();
         pi.serial
@@ -2175,8 +2154,8 @@ mod tests {
     /// `label_failure_is_fatal_only_when_asked` covers.
     #[test]
     fn refused_label_creates_the_area_on_linux() {
-        let tmp = TempDir::new("label_warn");
-        let path = tmp.0.join("u:object_r:rsprops_no_such_type:s0");
+        let tmp = FixtureDir::new("rsprops_area_label_warn");
+        let path = tmp.path().join("u:object_r:rsprops_no_such_type:s0");
         let area =
             PropertyAreaMap::new_rw(&path, Some(c"u:object_r:rsprops_no_such_type:s0")).unwrap();
         drop(area);
@@ -2188,8 +2167,8 @@ mod tests {
     /// removed (`EEXIST`), and no temp file is left either way.
     #[test]
     fn in_place_area_creates_only_a_new_file() {
-        let tmp = TempDir::new("in_place");
-        let path = tmp.0.join("properties_serial");
+        let tmp = FixtureDir::new("rsprops_area_in_place");
+        let path = tmp.path().join("properties_serial");
         let area = PropertyAreaMap::new_rw_in_place(&path, None).unwrap();
         drop(area);
         assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o444);
@@ -2203,7 +2182,7 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
-        let names: Vec<_> = std::fs::read_dir(&tmp.0)
+        let names: Vec<_> = std::fs::read_dir(tmp.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
@@ -2218,8 +2197,8 @@ mod tests {
     /// `refused_label_creates_the_area_on_linux`).
     #[test]
     fn refused_label_comes_after_the_header() {
-        let tmp = TempDir::new("label_last");
-        let path = tmp.0.join("properties_serial");
+        let tmp = FixtureDir::new("rsprops_area_label_last");
+        let path = tmp.path().join("properties_serial");
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -2250,9 +2229,9 @@ mod tests {
     /// rest of the 128 KiB is zero. Both creation paths write it.
     #[test]
     fn new_area_file_has_the_bionic_header() {
-        let tmp = TempDir::new("header_bytes");
-        let renamed = tmp.0.join("ctx");
-        let in_place = tmp.0.join("properties_serial");
+        let tmp = FixtureDir::new("rsprops_area_header_bytes");
+        let renamed = tmp.path().join("ctx");
+        let in_place = tmp.path().join("properties_serial");
         drop(PropertyAreaMap::new_rw(&renamed, None).unwrap());
         drop(PropertyAreaMap::new_rw_in_place(&in_place, None).unwrap());
 

@@ -1525,35 +1525,21 @@ mod tests {
 pub(crate) mod test_fixture {
     use super::*;
     use crate::property_info::LONG_FLAG;
+    use crate::test_support::FixtureDir;
     use crate::{build_trie, AreaWriterLock, MatchKeyword, PropertyInfoEntry};
-    use std::path::PathBuf;
-
-    /// Removes the dir on drop. Made before anything is created in it, so
-    /// a panic while the fixture is being built still removes it.
-    struct TempDir(PathBuf);
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     pub(crate) struct Fixture {
         pub(crate) sp: SystemProperties,
         // Declared after `sp`, so it is dropped after the writer.
-        dir: TempDir,
+        dir: FixtureDir,
     }
 
     impl Fixture {
         /// `tag` must differ between the tests of this binary: they run in
         /// parallel in one process and share the pid in the dir name.
         pub(crate) fn new(tag: &str) -> Self {
-            let guard = TempDir(
-                std::env::temp_dir().join(format!("rsprops_sp_{tag}_{}", std::process::id())),
-            );
-            let dir = &guard.0;
-            let _ = std::fs::remove_dir_all(dir);
-            std::fs::create_dir_all(dir).unwrap();
+            let guard = FixtureDir::new(&format!("rsprops_sp_{tag}"));
+            let dir = guard.path();
             let contexts = dir.join("property_contexts");
             std::fs::write(
                 &contexts,
@@ -1572,7 +1558,7 @@ pub(crate) mod test_fixture {
         }
 
         pub(crate) fn dir(&self) -> &Path {
-            &self.dir.0
+            self.dir.path()
         }
 
         /// What init's counter does on the 32768th update.

@@ -933,23 +933,7 @@ impl ContextsSerialized {
 mod tests {
     use super::*;
 
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("rsprops_lock_{tag}_{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_support::FixtureDir;
 
     fn plant(dir: &Path, name: &str) -> PathBuf {
         let path = dir.join(name);
@@ -1002,24 +986,24 @@ mod tests {
 
     #[test]
     fn acquire_sweeps_only_writer_temps() {
-        let tmp = TempDir::new("sweep");
-        let outside = TempDir::new("sweep_outside");
+        let tmp = FixtureDir::new("rsprops_lock_sweep");
+        let outside = FixtureDir::new("rsprops_lock_sweep_outside");
         let removed = [
-            plant(&tmp.0, ".area.tmp-123-4"),
-            plant(&tmp.0, ".property_info.tmp-99"),
+            plant(tmp.path(), ".area.tmp-123-4"),
+            plant(tmp.path(), ".property_info.tmp-99"),
         ];
         let kept = [
-            plant(&tmp.0, ".area.tmp-abc"),
-            plant(&tmp.0, ".area.tmp-1-x"),
-            plant(&tmp.0, "u:object_r:foo:s0"),
+            plant(tmp.path(), ".area.tmp-abc"),
+            plant(tmp.path(), ".area.tmp-1-x"),
+            plant(tmp.path(), "u:object_r:foo:s0"),
         ];
         // A symlink with a temp name pointing outside the directory: the
         // sweep must not delete it (nor what it points to).
-        let target = plant(&outside.0, "target");
-        let link = tmp.0.join(".property_info.tmp-2");
+        let target = plant(outside.path(), "target");
+        let link = tmp.path().join(".property_info.tmp-2");
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
-        let _lock = AreaWriterLock::acquire(&tmp.0).unwrap();
+        let _lock = AreaWriterLock::acquire(tmp.path()).unwrap();
 
         for path in &removed {
             assert!(!path.exists(), "{path:?} must be swept");
@@ -1036,12 +1020,12 @@ mod tests {
 
     #[test]
     fn sweep_runs_only_under_lock() {
-        let tmp = TempDir::new("sweep_lock");
-        let first = AreaWriterLock::acquire(&tmp.0).unwrap();
+        let tmp = FixtureDir::new("rsprops_lock_sweep_lock");
+        let first = AreaWriterLock::acquire(tmp.path()).unwrap();
         // A live writer's in-progress temp file.
-        let live = plant(&tmp.0, ".area.tmp-1-0");
+        let live = plant(tmp.path(), ".area.tmp-1-0");
 
-        let second = AreaWriterLock::acquire(&tmp.0);
+        let second = AreaWriterLock::acquire(tmp.path());
         assert!(
             matches!(second, Err(Error::Lock(_))),
             "a held lock must fail with an unwrapped Error::Lock: {second:?}"
@@ -1058,12 +1042,12 @@ mod tests {
     /// locked.
     #[test]
     fn dropped_lock_unlocks_while_fd_copy_is_open() {
-        let tmp = TempDir::new("fd_copy");
-        let lock = AreaWriterLock::acquire(&tmp.0).unwrap();
+        let tmp = FixtureDir::new("rsprops_lock_fd_copy");
+        let lock = AreaWriterLock::acquire(tmp.path()).unwrap();
         // Same open file description, as in a child's fd table.
         let copy = lock.file.try_clone().unwrap();
         drop(lock);
-        let again = AreaWriterLock::acquire(&tmp.0);
+        let again = AreaWriterLock::acquire(tmp.path());
         drop(copy);
         if let Err(e) = again {
             panic!("acquire after drop failed: {e}");
@@ -1076,14 +1060,14 @@ mod tests {
     /// whose descriptor copies would delay that close.)
     #[test]
     fn drop_in_another_process_does_not_unlock() {
-        let tmp = TempDir::new("fork_child");
-        let mut lock = AreaWriterLock::acquire(&tmp.0).unwrap();
+        let tmp = FixtureDir::new("rsprops_lock_fork_child");
+        let mut lock = AreaWriterLock::acquire(tmp.path()).unwrap();
         // The parent's descriptor, still open after the child's drop.
         let parent = lock.file.try_clone().unwrap();
         // What the child sees: `acquire` ran under another pid.
         lock.owner_pid = lock.owner_pid.wrapping_add(1);
         drop(lock);
-        let while_parent_holds = AreaWriterLock::acquire(&tmp.0);
+        let while_parent_holds = AreaWriterLock::acquire(tmp.path());
         assert!(
             matches!(while_parent_holds, Err(Error::Lock(_))),
             "the child's drop must not unlock: {while_parent_holds:?}"
@@ -1104,18 +1088,18 @@ mod tests {
     fn new_rw_locks_before_reading_property_info() {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let tmp = TempDir::new("lockfirst");
-        let held = AreaWriterLock::acquire(&tmp.0).unwrap();
+        let tmp = FixtureDir::new("rsprops_lock_lockfirst");
+        let held = AreaWriterLock::acquire(tmp.path()).unwrap();
         // Present but not a trie (0444, so no owner-write warning).
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o444)
-            .open(tmp.0.join("property_info"))
+            .open(tmp.path().join("property_info"))
             .unwrap()
             .write_all(b"not a trie")
             .unwrap();
-        let err = new_rw_err(&tmp.0);
+        let err = new_rw_err(tmp.path());
         assert!(matches!(err, Error::Lock(_)), "{err:?}");
         drop(held);
     }
@@ -1124,8 +1108,8 @@ mod tests {
     /// lock file and returns the loader's error.
     #[test]
     fn new_rw_without_property_info_creates_nothing() {
-        let parent = TempDir::new("noinfo");
-        let dir = parent.0.join("props");
+        let parent = FixtureDir::new("rsprops_lock_noinfo");
+        let dir = parent.path().join("props");
         let err = new_rw_err(&dir);
         assert!(
             matches!(&err, Error::Context { source, .. } if matches!(&**source, Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound)),
@@ -1139,17 +1123,18 @@ mod tests {
     /// load fails.
     #[test]
     fn new_rw_dangling_property_info_takes_lock() {
-        let tmp = TempDir::new("dangling");
-        std::os::unix::fs::symlink(tmp.0.join("missing"), tmp.0.join("property_info")).unwrap();
-        let err = new_rw_err(&tmp.0);
+        let tmp = FixtureDir::new("rsprops_lock_dangling");
+        std::os::unix::fs::symlink(tmp.path().join("missing"), tmp.path().join("property_info"))
+            .unwrap();
+        let err = new_rw_err(tmp.path());
         assert!(!matches!(err, Error::Lock(_)), "{err:?}");
-        assert!(tmp.0.join(".writer_lock").exists());
+        assert!(tmp.path().join(".writer_lock").exists());
     }
 
     #[test]
     fn acquire_creates_missing_dir() {
-        let parent = TempDir::new("mkdir");
-        let dir = parent.0.join("props");
+        let parent = FixtureDir::new("rsprops_lock_mkdir");
+        let dir = parent.path().join("props");
         let lock = AreaWriterLock::acquire(&dir).unwrap();
         assert!(dir.is_dir());
         assert_eq!(lock.dir(), dir.as_path());
@@ -1181,15 +1166,15 @@ mod tests {
     /// written.
     #[test]
     fn malformed_property_info_label_is_refused() {
-        let tmp = TempDir::new("label_bad");
-        let lock = AreaWriterLock::acquire(&tmp.0).unwrap();
+        let tmp = FixtureDir::new("rsprops_lock_label_bad");
+        let lock = AreaWriterLock::acquire(tmp.path()).unwrap();
         for label in ["", "\nu:object_r:property_info:s0", "u:object_r:a b:s0"] {
             match lock.publish_property_info(&small_trie(), Some(label)) {
                 Err(Error::InvalidArgument(msg)) => assert!(msg.contains("whitespace"), "{msg}"),
                 other => panic!("{label:?}: {other:?}"),
             }
         }
-        assert_eq!(names_in(&tmp.0), [".writer_lock"]);
+        assert_eq!(names_in(tmp.path()), [".writer_lock"]);
     }
 
     /// Where the kernel refuses the label, `property_info` keeps its
@@ -1201,10 +1186,10 @@ mod tests {
     #[test]
     fn refused_property_info_label_publishes_nothing() {
         const UNKNOWN: &str = "u:object_r:rsprops_no_such_type:s0";
-        let tmp = TempDir::new("label_refused");
-        let lock = AreaWriterLock::acquire(&tmp.0).unwrap();
+        let tmp = FixtureDir::new("rsprops_lock_label_refused");
+        let lock = AreaWriterLock::acquire(tmp.path()).unwrap();
         lock.publish_property_info(&small_trie(), None).unwrap();
-        let before = std::fs::read(tmp.0.join("property_info")).unwrap();
+        let before = std::fs::read(tmp.path().join("property_info")).unwrap();
         let other = crate::build_trie(&[], "u:object_r:other_prop:s0", "string").unwrap();
         match lock.publish_property_info(&other, Some(UNKNOWN)) {
             Ok(()) => {
@@ -1215,8 +1200,11 @@ mod tests {
             // `fsetxattr`, not from an earlier step.
             Err(e) => assert!(format!("{e}").contains(UNKNOWN), "{e:?}"),
         }
-        assert_eq!(std::fs::read(tmp.0.join("property_info")).unwrap(), before);
-        assert_eq!(names_in(&tmp.0), [".writer_lock", "property_info"]);
+        assert_eq!(
+            std::fs::read(tmp.path().join("property_info")).unwrap(),
+            before
+        );
+        assert_eq!(names_in(tmp.path()), [".writer_lock", "property_info"]);
     }
 
     /// The label is set only after the trie is written, synced and passed
@@ -1225,18 +1213,21 @@ mod tests {
     #[test]
     fn property_info_label_is_set_after_the_loader_check() {
         const UNKNOWN: &str = "u:object_r:rsprops_no_such_type:s0";
-        let tmp = TempDir::new("label_order");
-        let lock = AreaWriterLock::acquire(&tmp.0).unwrap();
+        let tmp = FixtureDir::new("rsprops_lock_label_order");
+        let lock = AreaWriterLock::acquire(tmp.path()).unwrap();
         lock.publish_property_info(&small_trie(), None).unwrap();
-        let before = std::fs::read(tmp.0.join("property_info")).unwrap();
+        let before = std::fs::read(tmp.path().join("property_info")).unwrap();
         let mut bad = small_trie();
         bad.truncate(bad.len() - 4);
         let e = lock.publish_property_info(&bad, Some(UNKNOWN)).unwrap_err();
         let msg = format!("{e:?}");
         assert!(msg.contains("Rejected property_info trie"), "{msg}");
         assert!(!msg.contains(UNKNOWN), "{msg}");
-        assert_eq!(std::fs::read(tmp.0.join("property_info")).unwrap(), before);
-        assert_eq!(names_in(&tmp.0), [".writer_lock", "property_info"]);
+        assert_eq!(
+            std::fs::read(tmp.path().join("property_info")).unwrap(),
+            before
+        );
+        assert_eq!(names_in(tmp.path()), [".writer_lock", "property_info"]);
     }
 
     /// Under SELinux the published file has the label. The label is the
@@ -1249,10 +1240,10 @@ mod tests {
             eprintln!("skipped: SELinux is off");
             return;
         }
-        let tmp = TempDir::new("label_on");
-        let lock = AreaWriterLock::acquire(&tmp.0).unwrap();
+        let tmp = FixtureDir::new("rsprops_lock_label_on");
+        let lock = AreaWriterLock::acquire(tmp.path()).unwrap();
         lock.publish_property_info(&small_trie(), None).unwrap();
-        let default_label = selinux_label_of(&tmp.0.join("property_info"));
+        let default_label = selinux_label_of(&tmp.path().join("property_info"));
         let Some(label) = std::env::var_os("HOME")
             .map(|home| selinux_label_of(Path::new(&home)))
             .filter(|label| *label != default_label)
@@ -1268,7 +1259,7 @@ mod tests {
             }
             Err(e) => panic!("{e:?}"),
         }
-        assert_eq!(selinux_label_of(&tmp.0.join("property_info")), label);
+        assert_eq!(selinux_label_of(&tmp.path().join("property_info")), label);
     }
 
     /// In place (Android), `property_info` is written at its final name,
@@ -1276,22 +1267,22 @@ mod tests {
     /// first file and names the reason.
     #[test]
     fn in_place_property_info_is_written_once() {
-        let tmp = TempDir::new("info_in_place");
-        let lock = AreaWriterLock::acquire(&tmp.0).unwrap();
+        let tmp = FixtureDir::new("rsprops_lock_info_in_place");
+        let lock = AreaWriterLock::acquire(tmp.path()).unwrap();
         lock.publish(&small_trie(), None, true).unwrap();
-        let info = tmp.0.join("property_info");
+        let info = tmp.path().join("property_info");
         let mode = std::os::unix::fs::PermissionsExt::mode(
             &std::fs::metadata(&info).unwrap().permissions(),
         );
         assert_eq!(mode & 0o777, 0o444);
         assert_eq!(std::fs::read(&info).unwrap(), small_trie());
-        assert_eq!(names_in(&tmp.0), [".writer_lock", "property_info"]);
+        assert_eq!(names_in(tmp.path()), [".writer_lock", "property_info"]);
 
         let other = crate::build_trie(&[], "u:object_r:other_prop:s0", "string").unwrap();
         let err = lock.publish(&other, None, true).unwrap_err();
         assert!(format!("{err}").contains("fresh properties dir"), "{err:?}");
         assert_eq!(std::fs::read(&info).unwrap(), small_trie());
-        assert_eq!(names_in(&tmp.0), [".writer_lock", "property_info"]);
+        assert_eq!(names_in(tmp.path()), [".writer_lock", "property_info"]);
     }
 
     /// In place, a create that fails for a reason other than `EEXIST`
@@ -1299,9 +1290,9 @@ mod tests {
     /// dir" hint.
     #[test]
     fn in_place_create_failure_hints_only_on_eexist() {
-        let tmp = TempDir::new("info_in_place_enoent");
-        let lock = AreaWriterLock::acquire(&tmp.0).unwrap();
-        std::fs::remove_dir_all(&tmp.0).unwrap();
+        let tmp = FixtureDir::new("rsprops_lock_info_in_place_enoent");
+        let lock = AreaWriterLock::acquire(tmp.path()).unwrap();
+        std::fs::remove_dir_all(tmp.path()).unwrap();
         let err = lock.publish(&small_trie(), None, true).unwrap_err();
         assert!(
             matches!(err.root_cause(), Error::Io(io)
@@ -1320,15 +1311,15 @@ mod tests {
     #[test]
     fn existing_serial_in_place_fails_before_any_area_is_replaced() {
         use std::os::unix::fs::MetadataExt;
-        let tmp = TempDir::new("serial_exists");
-        let lock = AreaWriterLock::acquire(&tmp.0).unwrap();
+        let tmp = FixtureDir::new("rsprops_lock_serial_exists");
+        let lock = AreaWriterLock::acquire(tmp.path()).unwrap();
         lock.publish(&small_trie(), None, false).unwrap();
         // A previous writer's directory: its areas and `properties_serial`.
-        drop(ContextsSerialized::new_rw_with(&tmp.0, Some(lock), false).unwrap());
-        let area = tmp.0.join("u:object_r:default_prop:s0");
+        drop(ContextsSerialized::new_rw_with(tmp.path(), Some(lock), false).unwrap());
+        let area = tmp.path().join("u:object_r:default_prop:s0");
         let ino = std::fs::metadata(&area).unwrap().ino();
 
-        let err = match ContextsSerialized::new_rw_with(&tmp.0, None, true) {
+        let err = match ContextsSerialized::new_rw_with(tmp.path(), None, true) {
             Ok(_) => panic!("an existing properties_serial must fail new_rw"),
             Err(e) => e,
         };
@@ -1346,19 +1337,19 @@ mod tests {
     /// (skipped where the kernel takes it).
     #[test]
     fn in_place_failure_removes_the_new_file() {
-        let tmp = TempDir::new("info_in_place_fail");
-        let lock = AreaWriterLock::acquire(&tmp.0).unwrap();
+        let tmp = FixtureDir::new("rsprops_lock_info_in_place_fail");
+        let lock = AreaWriterLock::acquire(tmp.path()).unwrap();
         let mut bad = small_trie();
         bad.truncate(bad.len() - 4);
         lock.publish(&bad, None, true).unwrap_err();
-        assert_eq!(names_in(&tmp.0), [".writer_lock"]);
+        assert_eq!(names_in(tmp.path()), [".writer_lock"]);
 
         const UNKNOWN: &str = "u:object_r:rsprops_no_such_type:s0";
         match lock.publish(&small_trie(), Some(UNKNOWN), true) {
             Ok(()) => eprintln!("skipped the label case: the kernel took {UNKNOWN}"),
             Err(e) => {
                 assert!(format!("{e}").contains(UNKNOWN), "{e:?}");
-                assert_eq!(names_in(&tmp.0), [".writer_lock"]);
+                assert_eq!(names_in(tmp.path()), [".writer_lock"]);
             }
         }
     }

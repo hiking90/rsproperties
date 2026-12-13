@@ -413,6 +413,14 @@ impl<'a> PropertyInfoArea<'a> {
         self.type_at(type_index)
     }
 
+    /// The SELinux context of `name`, or `None` when no entry and no
+    /// default gives it one.
+    #[cfg(feature = "builder")]
+    pub(crate) fn context(&self, name: &str) -> Result<Option<&'a str>> {
+        let (context_index, _) = self.get_property_info_indexes(name);
+        self.context_at(context_index)
+    }
+
     /// The context string at `index` of the contexts table, `None` for
     /// [`NO_INDEX`].
     #[cfg(feature = "builder")]
@@ -920,9 +928,7 @@ impl PropertyInfoTrie {
     /// the lookups of [`crate::SystemProperties`]. Bytes damaged there give
     /// `Ok(None)`, or the context of the entries that could be read.
     pub fn context(&self, name: &str) -> Result<Option<&str>> {
-        let area = self.area();
-        let (context_index, _) = area.get_property_info_indexes(name);
-        area.context_at(context_index)
+        self.area().context(name)
     }
 
     /// The `property_contexts` type of `name` (`"string"`, `"int"`,
@@ -976,26 +982,14 @@ mod tests {
     use crate::property_info_serializer::{build_trie, PropertyInfoEntry};
     use std::os::unix::fs::OpenOptionsExt;
 
-    /// Removes the dir on drop; made before the dir is created, so a
-    /// failing assert still removes it.
-    struct TempDir(std::path::PathBuf);
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_support::FixtureDir;
 
     /// AOSP opens `property_info` with `O_NOFOLLOW`: a symlink as the last
     /// path component is refused even when it points to a valid file.
     #[test]
     fn load_path_refuses_symlinked_property_info() {
-        let guard = TempDir(
-            std::env::temp_dir().join(format!("rsprops_pinfo_link_{}", std::process::id())),
-        );
-        let dir = &guard.0;
-        let _ = std::fs::remove_dir_all(dir);
-        std::fs::create_dir_all(dir).unwrap();
+        let guard = FixtureDir::new("rsprops_pinfo_link");
+        let dir = guard.path();
 
         let entries = vec![PropertyInfoEntry::prefix(
             "test.".to_owned(),
@@ -1112,12 +1106,8 @@ mod tests {
 
         // The same bytes published as a `property_info` file and read back
         // through the mmap reader `SystemProperties` uses.
-        let guard = TempDir(
-            std::env::temp_dir().join(format!("rsprops_pinfo_trie_{}", std::process::id())),
-        );
-        let dir = &guard.0;
-        let _ = std::fs::remove_dir_all(dir);
-        std::fs::create_dir_all(dir).unwrap();
+        let guard = FixtureDir::new("rsprops_pinfo_trie");
+        let dir = guard.path();
         let path = dir.join("property_info");
         // 0444, as in `load_path_refuses_symlinked_property_info`: with
         // `strict-file-validation`, `load_path` refuses an owner-writable
@@ -1132,9 +1122,7 @@ mod tests {
         let published = PropertyInfoAreaFile::load_path(&path).unwrap();
         let area = published.property_info_area();
         for (name, context, property_type) in cases {
-            let (context_index, _) = area.get_property_info_indexes(name);
-            let offset = area.context_offset(context_index as usize).unwrap();
-            assert_eq!(area.cstr(offset).unwrap().to_str(), Ok(context), "{name}");
+            assert_eq!(area.context(name).unwrap(), Some(context), "{name}");
             assert_eq!(
                 area.property_type(name).unwrap(),
                 Some(property_type),
@@ -1203,9 +1191,7 @@ mod tests {
         const EMPTY_EXACT: &str = "u:object_r:empty_exact_prop:s0";
 
         fn context_of<'a>(area: &PropertyInfoArea<'a>, name: &str) -> &'a str {
-            let (index, _) = area.get_property_info_indexes(name);
-            let offset = area.context_offset(index as usize).unwrap();
-            area.cstr(offset).unwrap().to_str().unwrap()
+            area.context(name).unwrap().unwrap()
         }
 
         let mut trie = TrieBuilder::new("u:object_r:default_prop:s0", "string").unwrap();

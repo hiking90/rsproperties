@@ -295,15 +295,19 @@ pub(crate) mod test_support {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::{Path, PathBuf};
 
-    /// `temp_dir()/<tag>_<pid>`, removed on drop (panics included). The
-    /// guard holds the path before the dir is created, so nothing created
-    /// after `new` outlives a failing test. Tests of one binary share the
-    /// pid: `tag` must differ between tests that can run concurrently.
+    /// `temp_dir()/<tag>_<pid>`, empty when `new` returns and removed on
+    /// drop (panics included). The guard holds the path before the dir is
+    /// created, so nothing created after `new` outlives a failing test.
+    /// Tests of one binary share the pid: `tag` must differ between tests
+    /// that can run concurrently, across modules too (each module starts
+    /// its tags with its own prefix).
     pub(crate) struct FixtureDir(PathBuf);
 
     impl FixtureDir {
         pub(crate) fn new(tag: &str) -> Self {
             let guard = Self(std::env::temp_dir().join(format!("{tag}_{}", std::process::id())));
+            // A leftover of an earlier run whose pid this one reuses.
+            std::fs::remove_dir_all(&guard.0).ok();
             std::fs::create_dir_all(&guard.0).unwrap();
             guard
         }
