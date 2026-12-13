@@ -651,17 +651,12 @@ impl<'a> PropertyInfoArea<'a> {
             }
         }
 
-        // AOSP parity: upstream re-runs the prefix scan here even though
-        // the loop's final iteration already covered this node with the
-        // same arguments (same first match, same overwrite) — kept for
-        // behavioral parity with the reference walk, not because it can
-        // change the result.
-        self.check_prefix_match(
-            remaining_name,
-            &trie_node,
-            &mut return_context_index,
-            &mut return_type_index,
-        );
+        // AOSP `GetPropertyInfoIndexes` calls `CheckPrefixMatch` once more
+        // here. That call is the end-of-walk prefix scan of the first
+        // version (system/core d853f77ed), kept when 26eba2879 moved the
+        // scan into the loop. The loop's last iteration has already
+        // scanned this node with this `remaining_name`, and the scan
+        // writes the same first match again, so it is left out.
         (return_context_index, return_type_index)
     }
 
