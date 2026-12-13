@@ -6,12 +6,9 @@
 use std::time::Duration;
 
 use crate::errors::*;
+use crate::property_info::DIRTY_FLAG as DIRTY;
 use crate::system_properties::{wait_forever, Deadline, PropertyIndex, SystemProperties};
 use crate::wait_step::{creation, drive, Step, Wait, WaitOn, WaitStep};
-
-/// Bit 0 of a property serial: set by a writer's first store of an update
-/// and cleared by its last.
-const DIRTY: u32 = 1;
 
 /// The property a watcher has read.
 #[derive(Clone, Copy)]

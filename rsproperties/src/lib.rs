@@ -765,15 +765,16 @@ where
         return default();
     };
     // `None` from the callback means "use the default". The default is
-    // produced below, after `read_with` released the read lock, so the
-    // callback never owns it.
-    match props.read_with(name, |value| {
+    // produced below, after `read_if_present` released the read lock, so
+    // the callback never owns it. A missing entry is `Ok(None)` there, so
+    // the fallback path does not allocate a `NotFound` error.
+    match props.read_if_present(name, |value| {
         if value.is_empty() {
             return None;
         }
         T::from_property(value)
     }) {
-        Ok(Some(v)) => v,
+        Ok(Some(Some(v))) => v,
         _ => default(),
     }
 }

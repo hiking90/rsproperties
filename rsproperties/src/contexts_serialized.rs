@@ -809,27 +809,13 @@ impl ContextsSerialized {
         }
     }
 
+    /// The read guard of `name`'s area and its context index. An area that
+    /// cannot be opened is not logged here: `read_with` and `find` log the
+    /// error with the name, and the appcompat override probe
+    /// (`SystemProperties::probe_override`) must not log at all, since a
+    /// process that may not open the override name's area falls back to
+    /// the plain name on every read, like bionic.
     pub(crate) fn prop_area_for_name(&self, name: &str) -> Result<(PropertyAreaGuard<'_>, u32)> {
-        self.prop_area_for_name_impl(name, true)
-    }
-
-    /// [`Self::prop_area_for_name`] without the `error!` line for an area
-    /// that cannot be opened. For the appcompat override probe
-    /// (`SystemProperties::probe_override`): a process that may not open
-    /// the override name's area falls back to the plain name on every
-    /// read, like bionic, and must not log an error each time.
-    pub(crate) fn prop_area_for_name_quiet(
-        &self,
-        name: &str,
-    ) -> Result<(PropertyAreaGuard<'_>, u32)> {
-        self.prop_area_for_name_impl(name, false)
-    }
-
-    fn prop_area_for_name_impl(
-        &self,
-        name: &str,
-        log_open_failure: bool,
-    ) -> Result<(PropertyAreaGuard<'_>, u32)> {
         let (index, _) = self
             .property_info_area_file
             .property_info_area()
@@ -837,12 +823,7 @@ impl ContextsSerialized {
         // `{name:?}`: read paths and `SystemProperties::set` (via `find`)
         // reach here with an unvalidated name, and log this error.
         let node = self.context_node_at(index, &format_args!("property {name:?}"), true)?;
-        let area = node.property_area().inspect_err(|e| {
-            if log_open_failure {
-                error!("Failed to get property area for {name:?}: {e}");
-            }
-        })?;
-        Ok((area, index))
+        Ok((node.property_area()?, index))
     }
 
     /// The `property_contexts` type of `name` (`"string"`, `"int"`,
@@ -897,12 +878,10 @@ impl ContextsSerialized {
             .property_info_area()
             .get_property_info_indexes(name);
         // `{name:?}`: `SystemProperties::add` reaches here before the name
-        // is validated, and its log line prints this error.
+        // is validated, and its log line prints this error (and the one
+        // from opening the area).
         let node = self.context_node_at(index, &format_args!("property {name:?}"), true)?;
-        let area = node
-            .property_area_mut()
-            .inspect_err(|e| error!("Failed to get mutable property area for {name:?}: {e}"))?;
-        Ok((area, index))
+        Ok((node.property_area_mut()?, index))
     }
 
     pub(crate) fn serial_prop_area(&self) -> &PropertyArea {
@@ -934,6 +913,8 @@ impl ContextsSerialized {
         })
     }
 
+    /// Not logged here: its only caller, `SystemProperties::update`, logs
+    /// the error.
     #[cfg(feature = "builder")]
     pub(crate) fn prop_area_mut_with_index(
         &self,
@@ -945,9 +926,6 @@ impl ContextsSerialized {
             false,
         )?
         .property_area_mut()
-        .inspect_err(|e| {
-            error!("Failed to get mutable property area for context index {context_index}: {e}")
-        })
     }
 }
 

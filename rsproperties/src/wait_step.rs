@@ -157,10 +157,8 @@ impl WaitStep for CleanSerialWait<'_> {
     type Output = u32;
 
     fn step(&mut self) -> Result<Step<u32>> {
-        /// Bit 0 of a property serial: set during an update.
-        const DIRTY: u32 = 1;
         let word = self.props.serial_word(self.index)?;
-        Ok(if word & DIRTY == 0 {
+        Ok(if !crate::property_info::serial_is_dirty(word) {
             Step::Done(word)
         } else {
             Step::Wait(Wait {
