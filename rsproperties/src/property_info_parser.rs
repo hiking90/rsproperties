@@ -707,10 +707,6 @@ pub(crate) struct PropertyInfoAreaFile {
 }
 
 impl PropertyInfoAreaFile {
-    pub(crate) fn load_default_path() -> Result<Self> {
-        Self::load_path(Path::new(crate::system_properties::PROP_TREE_FILE))
-    }
-
     pub(crate) fn load_path(path: &Path) -> Result<Self> {
         // `O_NOFOLLOW` like AOSP `PropertyInfoAreaFile::LoadPath`: a
         // symlink as the last path component fails with `ELOOP` instead of
@@ -740,16 +736,9 @@ impl PropertyInfoAreaFile {
             cfg!(feature = "strict-file-validation"),
         )?;
 
-        // `metadata.len()` is u64; a plain `as usize` would truncate on
-        // 32-bit targets, letting a 2^32 + k byte file pass the minimum-
-        // size validation above but map only k bytes — turning `header()`'s
-        // validated-on-load invariant into a reachable panic.
-        let size = usize::try_from(metadata.len()).map_err(|_| {
-            Error::FileValidation(format!(
-                "File too large to map on this platform: {} bytes in {path:?}",
-                metadata.len()
-            ))
-        })?;
+        // A truncated size would turn `header()`'s validated-on-load
+        // invariant into a reachable panic.
+        let size = crate::file_validation::mapped_len(&metadata, path)?;
 
         let this = Self {
             mmap: ImmutableFileMap::open(file, size)?,

@@ -724,6 +724,11 @@ pub(crate) struct PropertyAreaMap {
 /// Where the data region starts in the mapping: right after the header.
 const DATA_OFFSET: usize = mem::size_of::<PropertyArea>();
 
+/// The xattr that holds a file's SELinux context (bionic
+/// `XATTR_NAME_SELINUX`). The bare `"selinux"` without the namespace is
+/// refused by the kernel with `EOPNOTSUPP`.
+pub(crate) const XATTR_NAME_SELINUX: &str = "security.selinux";
+
 /// What a failed `fsetxattr` of an area's SELinux `context` does.
 ///
 /// With `fatal` (on Android) the area is not created: bionic records the
@@ -889,7 +894,7 @@ impl PropertyAreaMap {
             // the relabel does not affect it.
             let labeled = fs::fsetxattr(
                 &file,
-                "security.selinux",
+                XATTR_NAME_SELINUX,
                 context.to_bytes_with_nul(),
                 fs::XattrFlags::empty(),
             );
@@ -936,15 +941,7 @@ impl PropertyAreaMap {
             mem::size_of::<PropertyArea>() as u64,
         )?;
 
-        // See `PropertyInfoAreaFile::load_path`: `as usize` would truncate
-        // on 32-bit targets and desync the mapped size from the validated
-        // file size.
-        let pa_size = usize::try_from(metadata.len()).map_err(|_| {
-            Error::FileValidation(format!(
-                "File too large to map on this platform: {} bytes in {filename:?}",
-                metadata.len()
-            ))
-        })?;
+        let pa_size = crate::file_validation::mapped_len(&metadata, filename)?;
 
         let thiz = Self {
             mmap: MemoryMap::new(&file, pa_size, false)?,

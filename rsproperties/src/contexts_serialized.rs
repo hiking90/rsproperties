@@ -37,11 +37,19 @@ use crate::property_info_parser::{PropertyInfoArea, PropertyInfoAreaFile};
 /// case-insensitive filesystem (macOS APFS default, where this crate's
 /// tests run writable) `"PROPERTY_INFO"` would otherwise pass the exact
 /// match yet replace the real `property_info`.
-const RESERVED_FILENAMES: &[&str] = &[".writer_lock", "properties_serial", "property_info"];
+const RESERVED_FILENAMES: &[&str] = &[
+    WRITER_LOCK_FILENAME,
+    PROPERTIES_SERIAL_FILENAME,
+    PROPERTY_INFO_FILENAME,
+];
 
 /// Name of the writer lock file inside the properties directory.
-#[cfg(feature = "builder")]
 const WRITER_LOCK_FILENAME: &str = ".writer_lock";
+/// Name of the global serial area inside the properties directory.
+const PROPERTIES_SERIAL_FILENAME: &str = "properties_serial";
+/// Name of the serialized `property_contexts` trie inside the properties
+/// directory.
+const PROPERTY_INFO_FILENAME: &str = "property_info";
 
 /// Name prefix of the temp file `AreaWriterLock::publish_property_info`
 /// renames into place: `.property_info.tmp-<pid>`. Same format as the
@@ -141,11 +149,7 @@ fn try_build_context_node(
     // The owned context is only consumed by `open()` (writable path) for
     // SELinux labeling; read-only nodes skip the allocation.
     let context = writable.then(|| context_cstr.to_owned());
-    Ok(ContextNode::new(
-        writable,
-        context,
-        dirname.join(context_name),
-    ))
+    Ok(ContextNode::new(context, dirname.join(context_name)))
 }
 
 // Pre-defined CStr constants to avoid unsafe code at runtime
@@ -424,7 +428,7 @@ impl AreaWriterLock {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
 
-        let path = self.dir.join("property_info");
+        let path = self.dir.join(PROPERTY_INFO_FILENAME);
         let temp = self
             .dir
             .join(format!("{PROPERTY_INFO_TMP_PREFIX}{}", std::process::id()));
@@ -479,7 +483,8 @@ impl AreaWriterLock {
                 let mut value = Vec::with_capacity(label.len() + 1);
                 value.extend_from_slice(label.as_bytes());
                 value.push(0);
-                fs::fsetxattr(&file, "security.selinux", &value, fs::XattrFlags::empty())
+                let name = crate::property_area::XATTR_NAME_SELINUX;
+                fs::fsetxattr(&file, name, &value, fs::XattrFlags::empty())
                     .context_with_location(format!(
                         "Failed to set SELinux label {label:?} on {tmp:?}"
                     ))?;
@@ -602,10 +607,9 @@ pub(crate) struct ContextsSerialized {
 
 impl ContextsSerialized {
     /// Read-only instance over `dirname`.
-    pub(crate) fn new_ro(dirname: &Path, load_default_path: bool) -> Result<Self> {
-        let (property_info_area_file, context_nodes) =
-            Self::load_nodes(false, dirname, load_default_path)?;
-        let serial_filename = dirname.join("properties_serial");
+    pub(crate) fn new_ro(dirname: &Path) -> Result<Self> {
+        let (property_info_area_file, context_nodes) = Self::load_nodes(false, dirname)?;
+        let serial_filename = dirname.join(PROPERTIES_SERIAL_FILENAME);
         let serial_property_area_map =
             PropertyAreaMap::new_ro(&serial_filename).inspect_err(|e| {
                 error!("Failed to map serial property area {serial_filename:?}: {e}")
@@ -649,14 +653,14 @@ impl ContextsSerialized {
                 // counts as present, takes the lock, and then fails the
                 // `O_NOFOLLOW` load. The probe only picks the error; the
                 // areas are built from the load below, under the lock.
-                let tree = dirname.join("property_info");
+                let tree = dirname.join(PROPERTY_INFO_FILENAME);
                 if std::fs::symlink_metadata(&tree).is_err() {
                     PropertyInfoAreaFile::load_path(&tree)?;
                 }
                 AreaWriterLock::acquire(dirname)?
             }
         };
-        let serial_filename = dirname.join("properties_serial");
+        let serial_filename = dirname.join(PROPERTIES_SERIAL_FILENAME);
         // In place, an existing `properties_serial` fails the `O_EXCL`
         // create below; fail here instead, before `open()` replaces any
         // context area, so a stale directory keeps its areas. Under the
@@ -671,7 +675,7 @@ impl ContextsSerialized {
         }
         // Under the lock no writer of this crate can replace
         // `property_info` (`publish_property_info` needs the lock).
-        let (property_info_area_file, context_nodes) = Self::load_nodes(true, dirname, false)?;
+        let (property_info_area_file, context_nodes) = Self::load_nodes(true, dirname)?;
 
         // `open()` takes `&self` (interior mutability via its RwLock) —
         // a `&mut` walk here would misread as structural mutation.
@@ -701,15 +705,9 @@ impl ContextsSerialized {
     fn load_nodes(
         writable: bool,
         dirname: &Path,
-        load_default_path: bool,
     ) -> Result<(PropertyInfoAreaFile, Vec<Option<ContextNode>>)> {
-        let tree_filename = dirname.join("property_info");
-
-        let property_info_area_file = if load_default_path {
-            PropertyInfoAreaFile::load_default_path()
-        } else {
-            PropertyInfoAreaFile::load_path(tree_filename.as_path())
-        }?;
+        let property_info_area_file =
+            PropertyInfoAreaFile::load_path(&dirname.join(PROPERTY_INFO_FILENAME))?;
 
         let property_info_area = property_info_area_file.property_info_area();
         let num_context_nodes = property_info_area.num_contexts();

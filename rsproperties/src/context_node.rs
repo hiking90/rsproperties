@@ -16,13 +16,13 @@ use crate::property_area::EntryOffset;
 use crate::property_area::PropertyAreaMap;
 
 pub(crate) struct ContextNode {
-    access_rw: bool,
     /// SELinux context this area belongs to (e.g.
     /// `u:object_r:system_prop:s0`). Applied as the `security.selinux`
     /// xattr when the area file is created read-write, mirroring bionic's
     /// `context_node::open` which labels each per-context file. `Some`
-    /// only for writable nodes — read-only instances never label files,
-    /// so they skip the allocation.
+    /// exactly for writable nodes, so it also decides whether [`Self::open`]
+    /// may create the area — read-only instances never label files, so
+    /// they skip the allocation.
     context: Option<CString>,
     filename: PathBuf,
     /// Lazy-initialized property area. Once a writer puts `Some`, no code
@@ -44,9 +44,9 @@ pub(crate) struct ContextNode {
 }
 
 impl ContextNode {
-    pub(crate) fn new(access_rw: bool, context: Option<CString>, filename: PathBuf) -> Self {
+    /// `context` is `Some` for a writable node (see the field).
+    pub(crate) fn new(context: Option<CString>, filename: PathBuf) -> Self {
         Self {
-            access_rw,
             context,
             filename,
             property_area: RwLock::new(None),
@@ -81,7 +81,7 @@ impl ContextNode {
     // Only `ContextsSerialized::new_rw` (builder) calls this.
     #[cfg_attr(not(feature = "builder"), allow(dead_code))]
     pub(crate) fn open(&self) -> Result<()> {
-        if !self.access_rw {
+        if self.context.is_none() {
             error!(
                 "Attempted to open context node without write access: {:?}",
                 self.filename
@@ -100,7 +100,7 @@ impl ContextNode {
         }
         if prop_area.is_some() {
             // A map exists but is read-only: the *read* path (`property_area`)
-            // lazily creates RO maps regardless of `access_rw`, and if it ran
+            // lazily creates RO maps on any node, and if it ran
             // before this open() the slot holds one. Returning Ok here would
             // report "opened" while every subsequent write fails — surface
             // the ordering violation instead.
@@ -191,15 +191,11 @@ impl ContextNode {
 /// Whether opening an area failed with `EACCES` or `EPERM`, looking
 /// through `Error::Context` wrappers (`PropertyAreaMap::new_ro` adds one).
 fn is_access_denied(e: &Error) -> bool {
-    match e {
-        Error::Context { source, .. } => is_access_denied(source),
-        // rustix `Errno`s arrive here as `Error::Io` too (errors.rs).
-        Error::Io(io) => matches!(
-            rustix::io::Errno::from_io_error(io),
-            Some(rustix::io::Errno::ACCESS | rustix::io::Errno::PERM)
-        ),
-        _ => false,
-    }
+    // rustix `Errno`s arrive here as `Error::Io` too (errors.rs).
+    matches!(e.root_cause(), Error::Io(io) if matches!(
+        rustix::io::Errno::from_io_error(io),
+        Some(rustix::io::Errno::ACCESS | rustix::io::Errno::PERM)
+    ))
 }
 
 fn lock_err<T>(kind: &'static str) -> impl Fn(std::sync::PoisonError<T>) -> Error {

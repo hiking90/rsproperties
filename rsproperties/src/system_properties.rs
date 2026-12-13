@@ -24,7 +24,6 @@ use crate::wait_step::{drive, CreationWait, SerialWait, ValueWait, WaitOn};
 use crate::waiter::Waiter;
 
 pub(crate) use crate::wire::PROP_VALUE_MAX;
-pub(crate) const PROP_TREE_FILE: &str = "/dev/__properties__/property_info";
 
 /// Name prefix under which bionic looks up an appcompat override first
 /// (`system_properties.cpp` `APPCOMPAT_PREFIX`).
@@ -404,14 +403,8 @@ impl SystemProperties {
     /// instead of the environment (tests cannot set the variable without
     /// racing the other tests of the process).
     fn new_ro(filename: &Path, appcompat_override: bool) -> Result<Self> {
-        let contexts = match ContextsSerialized::new_ro(filename, false) {
-            Ok(contexts) => contexts,
-            Err(e) => {
-                log::error!("Failed to load contexts from {filename:?}: {e}");
-                return Err(e);
-            }
-        };
-
+        let contexts = ContextsSerialized::new_ro(filename)
+            .inspect_err(|e| log::error!("Failed to load contexts from {filename:?}: {e}"))?;
         Ok(Self::with_contexts(contexts, appcompat_override))
     }
 
@@ -452,14 +445,8 @@ impl SystemProperties {
     /// header yet and fail to open the properties.
     #[cfg(feature = "builder")]
     pub fn new_area(dirname: &Path) -> Result<Self> {
-        let contexts = match ContextsSerialized::new_rw(dirname, None) {
-            Ok(contexts) => contexts,
-            Err(e) => {
-                log::error!("Failed to create area from {dirname:?}: {e}");
-                return Err(e);
-            }
-        };
-
+        let contexts = ContextsSerialized::new_rw(dirname, None)
+            .inspect_err(|e| log::error!("Failed to create area from {dirname:?}: {e}"))?;
         Ok(Self::with_contexts(contexts, false))
     }
 
@@ -470,14 +457,8 @@ impl SystemProperties {
     #[cfg(feature = "builder")]
     pub fn new_area_locked(lock: crate::AreaWriterLock) -> Result<Self> {
         let dir = lock.dir().to_path_buf();
-        let contexts = match ContextsSerialized::new_rw(&dir, Some(lock)) {
-            Ok(contexts) => contexts,
-            Err(e) => {
-                log::error!("Failed to create area from {dir:?}: {e}");
-                return Err(e);
-            }
-        };
-
+        let contexts = ContextsSerialized::new_rw(&dir, Some(lock))
+            .inspect_err(|e| log::error!("Failed to create area from {dir:?}: {e}"))?;
         Ok(Self::with_contexts(contexts, false))
     }
 
@@ -989,17 +970,15 @@ impl SystemProperties {
     pub fn update(&mut self, index: PropertyIndex, value: &str) -> Result<()> {
         // Another instance's offsets address an unrelated layout.
         self.check_index(index)?;
-        let mut res = match self.contexts.prop_area_mut_with_index(index.context_index) {
-            Ok(res) => res,
-            Err(e) => {
+        let mut res = self
+            .contexts
+            .prop_area_mut_with_index(index.context_index)
+            .inspect_err(|e| {
                 log::error!(
-                    "Failed to get mutable property area for context {}: {}",
-                    index.context_index,
-                    e
-                );
-                return Err(e);
-            }
-        };
+                    "Failed to get mutable property area for context {}: {e}",
+                    index.context_index
+                )
+            })?;
         let mut pa = res.property_area_mut();
 
         // Inspect through `&pi` first: validate ro., snapshot backup into a
@@ -1011,12 +990,11 @@ impl SystemProperties {
         let backup_len = {
             let name = pa
                 .property_info_name(index.property_index)
-                .map_err(|e| {
+                .inspect_err(|e| {
                     log::error!(
                         "Failed to read property name for index {}: {e}",
                         index.property_index
-                    );
-                    e
+                    )
                 })?
                 .to_bytes();
             if name.starts_with(b"ro.") {
@@ -1057,10 +1035,7 @@ impl SystemProperties {
         // land before the dirty bit — `backup_and_apply_write` makes that
         // ordering structural (the entry writer is unreachable otherwise).
         pa.backup_and_apply_write(index.property_index, &backup_buf[..backup_len], value)
-            .map_err(|e| {
-                log::error!("Failed to update property value: {e}");
-                e
-            })?;
+            .inspect_err(|e| log::error!("Failed to update property value: {e}"))?;
 
         // The value is fully published at this point — from here on NOTHING
         // may early-return. A failure would misreport a completed update
@@ -1081,6 +1056,16 @@ impl SystemProperties {
             Err(e) => log::warn!("Failed to re-fetch property info for futex wake: {e}"),
         }
 
+        self.publish_global_change("");
+        Ok(())
+    }
+
+    /// Bumps the global serial and wakes its waiters, after an update or an
+    /// add has been published. Infallible: the change is already visible,
+    /// and a missed FUTEX_WAKE only delays waiters (see `update`).
+    /// `wake_failure_suffix` goes into the warning a failed wake logs.
+    #[cfg(feature = "builder")]
+    fn publish_global_change(&self, wake_failure_suffix: &str) {
         let serial_pa = self.contexts.serial_prop_area();
         // RMW: never on a PROT_READ mapping (property_area.rs [R-WRITE]).
         debug_assert!(self.contexts.serial_area_writable());
@@ -1089,10 +1074,8 @@ impl SystemProperties {
         serial_pa.serial().fetch_add(1, Ordering::Release);
 
         if let Err(e) = futex_wake(serial_pa.serial()) {
-            log::warn!("Failed to wake global serial futex: {e}");
+            log::warn!("Failed to wake global serial futex{wake_failure_suffix}: {e}");
         }
-
-        Ok(())
     }
 
     /// The type `property_info` records for `name` — the `property_contexts`
@@ -1118,34 +1101,20 @@ impl SystemProperties {
         // PROP_VALUE_MAX (stored as long properties).
         crate::wire::validate_value_len(name, value).inspect_err(|e| log::error!("{e}"))?;
 
-        let mut res = match self.contexts.prop_area_mut_for_name(name) {
-            Ok(res) => res,
-            Err(e) => {
-                log::error!("Failed to get mutable property area for {name:?}: {e}");
-                return Err(e);
-            }
-        };
-        let mut pa = res.0.property_area_mut();
+        let mut res = self
+            .contexts
+            .prop_area_mut_for_name(name)
+            .inspect_err(|e| {
+                log::error!("Failed to get mutable property area for {name:?}: {e}")
+            })?;
+        res.0
+            .property_area_mut()
+            .add(name, value)
+            .inspect_err(|e| log::error!("Failed to add property {name:?} to area: {e}"))?;
 
-        match pa.add(name, value) {
-            Ok(_) => {}
-            Err(e) => {
-                log::error!("Failed to add property {name:?} to area: {e}");
-                return Err(e);
-            }
-        }
-
-        let serial_pa = self.contexts.serial_prop_area();
-        // Atomic RMW: see note in `update`.
-        debug_assert!(self.contexts.serial_area_writable());
-        serial_pa.serial().fetch_add(1, Ordering::Release);
-
-        // See the wake-failure note in `update`: the property is already
-        // added and the serial bumped — report success.
-        if let Err(e) = futex_wake(serial_pa.serial()) {
-            log::warn!("Failed to wake global serial futex after adding property: {e}");
-        }
-
+        // The property is already added: report success whatever the wake
+        // does.
+        self.publish_global_change(" after adding property");
         Ok(())
     }
 
