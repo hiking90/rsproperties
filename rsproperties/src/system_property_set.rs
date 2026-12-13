@@ -314,36 +314,61 @@ fn connect_with_timeout(path: &Path, timeout: Duration) -> std::io::Result<UnixS
     Ok(UnixStream::from(fd))
 }
 
+/// `send(MSG_NOSIGNAL)`, so a closed peer is `EPIPE` and never SIGPIPE.
+/// Elsewhere than Linux and Android a plain send: macOS is a build target
+/// only; the sync path's socket has `SO_NOSIGPIPE` there, the tokio one
+/// does not.
+fn send_nosignal(fd: impl std::os::fd::AsFd, buf: &[u8]) -> std::io::Result<usize> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = rustix::net::SendFlags::NOSIGNAL;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let flags = rustix::net::SendFlags::empty();
+    rustix::net::send(fd, buf, flags).map_err(std::io::Error::from)
+}
+
+/// The result of arming SO_RCVTIMEO or SO_SNDTIMEO before a read or write,
+/// the only timeouts the sync transport sets. On Linux and Android
+/// `sock_set_timeout` checks only the value, never the socket's state, so
+/// a failure is reported: without the timeout the next syscall could
+/// block without bound. macOS (a build target only) fails it with EINVAL
+/// once the peer's FIN has been processed; that one is ignored, because a
+/// read then returns the buffered bytes or EOF and a write fails with
+/// EPIPE, neither of which blocks.
+fn arm_timeout(armed: std::io::Result<()>) -> std::io::Result<()> {
+    match armed {
+        Err(e)
+            if cfg!(target_os = "macos")
+                && e.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error()) =>
+        {
+            Ok(())
+        }
+        armed => armed,
+    }
+}
+
 struct ServiceConnection {
     stream: UnixStream,
 }
 
 impl ServiceConnection {
     fn connect(route: Route) -> Result<Self> {
-        let property_service_socket = get_property_service_socket();
-
         // Try the system-property socket for `sys.powerctl`, falling back to
         // the regular service socket if connection fails. Connect itself is
         // the only check that does not race the open (`fs::metadata` would).
-        let stream = match route {
-            Route::ForSystemFirst => {
-                let system_socket = get_property_service_for_system_socket();
-                connect_with_timeout(&system_socket, SERVICE_IO_TIMEOUT)
-                    .or_else(|first_err| {
-                        log::warn!(
-                            "Connect to {system_socket:?} failed ({first_err}); falling back to {property_service_socket:?}"
-                        );
-                        connect_with_timeout(&property_service_socket, SERVICE_IO_TIMEOUT)
-                    })?
-            }
-            Route::Default => connect_with_timeout(&property_service_socket, SERVICE_IO_TIMEOUT)?,
-        };
+        let sockets = Sockets::of(route);
+        let stream =
+            connect_with_timeout(&sockets.first, SERVICE_IO_TIMEOUT).or_else(|first_err| {
+                match &sockets.fallback {
+                    Some(fallback) => {
+                        sockets.log_fallback(&first_err, fallback);
+                        connect_with_timeout(fallback, SERVICE_IO_TIMEOUT)
+                    }
+                    None => Err(first_err),
+                }
+            })?;
 
-        // Failure to arm the timeouts would silently drop the no-hang
-        // guarantee, so it is an error rather than a `let _ =`.
-        stream.set_read_timeout(Some(SERVICE_IO_TIMEOUT))?;
-        stream.set_write_timeout(Some(SERVICE_IO_TIMEOUT))?;
-
+        // No timeouts here: `send`, `recv_i32` and `wait_for_socket_close`
+        // arm one before every read and write (`arm_timeout`).
         Ok(Self { stream })
     }
 
@@ -354,14 +379,9 @@ impl ServiceConnection {
         // server trickling one byte per window would stretch "2 seconds"
         // into 4×. Enforce `budget` as a total budget — the same
         // deadline pattern as `send` and `wait_for_socket_close`.
+        // With `budget = None` no read timeout is armed: `connect` arms
+        // none and `send` arms only SO_SNDTIMEO.
         let deadline = budget.map(|budget| (budget, Instant::now() + budget));
-        if deadline.is_none() {
-            // Clear the connect-time static timeout, or it would still end
-            // the wait after SERVICE_IO_TIMEOUT. Propagated, unlike the
-            // best-effort re-arm below: if it stays armed, a slow reply
-            // becomes the `TimedOut` this mode exists to avoid.
-            self.stream.set_read_timeout(None)?;
-        }
         let mut buf = [0u8; 4];
         let mut filled = 0usize;
         while filled < buf.len() {
@@ -376,15 +396,7 @@ impl ServiceConnection {
                         ),
                     )));
                 }
-                // Best-effort re-arm: on macOS `setsockopt` fails with
-                // EINVAL once the peer's FIN has been processed ("the
-                // socket has been shut down"), even though the buffered
-                // response bytes are still readable. Failing here would
-                // drop a response the server already sent; the
-                // connect-time static timeout remains armed as the
-                // per-syscall bound, and the deadline check above still
-                // bounds the total.
-                let _ = self.stream.set_read_timeout(Some(remaining));
+                arm_timeout(self.stream.set_read_timeout(Some(remaining)))?;
             }
             match self.stream.read(&mut buf[filled..]) {
                 Ok(0) => return Err(early_eof()),
@@ -393,12 +405,9 @@ impl ServiceConnection {
                 Err(e) => return Err(map_timeout_err(e, "waiting for property service response")),
             }
         }
-        // Deliberately NO timeout-restore here: connections are one-shot
-        // (a fresh `ServiceConnection` per request), so the small
-        // remaining-budget left armed is never observed — and the server
-        // may have already closed its end after responding, where a
-        // `setsockopt` would fail with EINVAL on macOS ("the socket has
-        // been shut down") depending on FIN arrival timing.
+        // No timeout restore: connections are one-shot (a fresh
+        // `ServiceConnection` per request), so the remaining budget left
+        // armed is never observed.
         Ok(i32::from_ne_bytes(buf))
     }
 
@@ -410,7 +419,7 @@ impl ServiceConnection {
         // desynchronise the length-prefixed protocol and leave the server
         // waiting for bytes that never arrive.
         //
-        // SO_SNDTIMEO re-arms per *syscall*, so with the static timeout a
+        // SO_SNDTIMEO bounds each *syscall*, so with one fixed timeout a
         // peer draining one byte per window could stretch "2 seconds" into
         // hours across a full frame. Enforce SERVICE_IO_TIMEOUT as a total
         // budget instead: re-arm the write timeout with the remaining
@@ -436,26 +445,10 @@ impl ServiceConnection {
             if remaining.is_zero() {
                 return Err(send_timed_out(written, total));
             }
-            // Best-effort re-arm, mirroring `recv_i32`: on macOS this
-            // `setsockopt` fails with EINVAL once the peer's FIN has been
-            // processed — propagating that would report "Invalid argument"
-            // where the *next write's* EPIPE/WriteZero is the real story.
-            // The connect-time static timeout stays armed as the
-            // per-syscall bound, and the deadline check above still bounds
-            // the total.
-            let _ = self.stream.set_write_timeout(Some(remaining));
+            arm_timeout(self.stream.set_write_timeout(Some(remaining)))?;
             // SO_SNDTIMEO expiry is EAGAIN -> `WouldBlock` (handled by
             // `map_timeout_err`); EINTR -> `Interrupted` (retried below).
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            let r = rustix::net::send(
-                &self.stream,
-                &frame[written..],
-                rustix::net::SendFlags::NOSIGNAL,
-            )
-            .map_err(std::io::Error::from);
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            let r = self.stream.write(&frame[written..]);
-            match r {
+            match send_nosignal(&self.stream, &frame[written..]) {
                 Ok(0) => return Err(write_zero()),
                 Ok(n) => written += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -489,29 +482,34 @@ struct PropertyMessage {
 impl PropertyMessage {
     /// Builds a fixed-size wire message. Rejects oversized name/value so the
     /// SET request cannot silently target a different key than the caller asked
-    /// for. Length checks at the call site are preserved as a defense in depth,
-    /// but this constructor is the type-level enforcement point.
+    /// for; this constructor is the only place the V1 limits are checked.
     fn new(cmd: u32, name: &str, value: &str) -> Result<Self> {
         let name_bytes = name.as_bytes();
         let value_bytes = value.as_bytes();
 
         // `>=`, not `>`: the V1 wire format requires NUL-terminated fields
         // (bionic rejects `strlen >= MAX`, and the server force-NULs the
-        // last byte, silently truncating an exactly-full field). For this
-        // constructor to be the enforcement point it must be at least as
-        // strict as the wire contract.
+        // last byte, silently truncating an exactly-full field).
         if name_bytes.len() >= PROP_NAME_MAX {
-            return Err(Error::InvalidArgument(format!(
-                "Property name length {} exceeds PROP_NAME_MAX - 1 = {}",
+            log::error!(
+                "Property name too long for V1 protocol: {} >= {}",
                 name_bytes.len(),
-                PROP_NAME_MAX - 1
+                PROP_NAME_MAX
+            );
+            return Err(Error::InvalidArgument(format!(
+                "Property name is too long: {}",
+                name_bytes.len()
             )));
         }
         if value_bytes.len() >= PROP_VALUE_MAX {
-            return Err(Error::InvalidArgument(format!(
-                "Property value length {} exceeds PROP_VALUE_MAX - 1 = {}",
+            log::error!(
+                "Property value too long for V1 protocol: {} >= {}",
                 value_bytes.len(),
-                PROP_VALUE_MAX - 1
+                PROP_VALUE_MAX
+            );
+            return Err(Error::InvalidArgument(format!(
+                "Property value is too long: {}",
+                value_bytes.len()
             )));
         }
 
@@ -609,10 +607,10 @@ fn protocol_version() -> ProtocolVersion {
 /// every drain problem here is logged and swallowed, never propagated.
 fn wait_for_socket_close(stream: &mut UnixStream, timeout: Duration) {
     // Half-close our write side so the server can finish; then drain.
-    // (No initial `set_read_timeout` here — the loop below re-arms the
-    // remaining budget before every read.)
+    // The loop below arms the remaining budget before every read. The
+    // timeout is not restored afterwards: the connection is dropped once
+    // this returns.
     let _ = stream.shutdown(Shutdown::Write);
-    let original_timeout = stream.read_timeout().ok().flatten();
 
     let started = Instant::now();
     let mut buf = [0u8; 64];
@@ -652,7 +650,6 @@ fn wait_for_socket_close(stream: &mut UnixStream, timeout: Duration) {
             }
         }
     }
-    let _ = stream.set_read_timeout(original_timeout);
 }
 
 /// V2 `(name, value)` length caps the client checks before connecting.
@@ -704,6 +701,36 @@ enum Route {
     ForSystemFirst,
 }
 
+/// The socket paths a request tries, in order: `first`, then `fallback`
+/// when connecting to `first` fails. Shared by the sync connect and the
+/// tokio transport.
+struct Sockets {
+    first: PathBuf,
+    fallback: Option<PathBuf>,
+}
+
+impl Sockets {
+    fn of(route: Route) -> Self {
+        match route {
+            Route::Default => Self {
+                first: get_property_service_socket(),
+                fallback: None,
+            },
+            Route::ForSystemFirst => Self {
+                first: get_property_service_for_system_socket(),
+                fallback: Some(get_property_service_socket()),
+            },
+        }
+    }
+
+    fn log_fallback(&self, first_err: &dyn std::fmt::Display, fallback: &Path) {
+        log::warn!(
+            "Connect to {:?} failed ({first_err}); falling back to {fallback:?}",
+            self.first
+        );
+    }
+}
+
 /// What the service answers a request with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reply {
@@ -747,30 +774,6 @@ fn prepare(name: &str, value: &str) -> Result<SetRequest> {
     };
     match protocol_version() {
         ProtocolVersion::V1 => {
-            if name.len() >= PROP_NAME_MAX {
-                log::error!(
-                    "Property name too long for V1 protocol: {} >= {}",
-                    name.len(),
-                    PROP_NAME_MAX
-                );
-                return Err(Error::InvalidArgument(format!(
-                    "Property name is too long: {}",
-                    name.len()
-                )));
-            }
-
-            if value.len() >= PROP_VALUE_MAX {
-                log::error!(
-                    "Property value too long for V1 protocol: {} >= {}",
-                    value.len(),
-                    PROP_VALUE_MAX
-                );
-                return Err(Error::InvalidArgument(format!(
-                    "Property value is too long: {}",
-                    value.len()
-                )));
-            }
-
             let prop_msg = PropertyMessage::new(PROP_MSG_SETPROP, name, value)?;
             Ok(SetRequest {
                 frame: prop_msg.as_bytes().to_vec(),
@@ -856,8 +859,8 @@ pub(crate) fn set(name: &str, value: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// SO_RCVTIMEO re-arms per *syscall*, so a peer trickling one byte per
-    /// window under the static timeout would stretch "2 seconds" well past
+    /// SO_RCVTIMEO bounds each *syscall*, so a peer trickling one byte per
+    /// window under one fixed timeout would stretch "2 seconds" well past
     /// the budget (~3.6s for this schedule). `recv_i32` must enforce
     /// `SERVICE_IO_TIMEOUT` as a total budget instead.
     #[test]
@@ -924,17 +927,18 @@ mod tests {
         );
     }
 
-    /// The Android mode (`budget = None`) waits past SERVICE_IO_TIMEOUT,
-    /// including the static read timeout `ServiceConnection::connect` arms: the
-    /// reply here arrives after ~2.5 s and must be returned, not
-    /// `TimedOut` (init applies the set regardless of the client's wait).
+    /// The Android mode (`budget = None`) waits past SERVICE_IO_TIMEOUT:
+    /// after `send` has armed its write timeout, no read timeout is in
+    /// effect, so the reply here, which arrives ~2.5 s after the request,
+    /// must be returned, not `TimedOut` (init applies the set regardless
+    /// of the client's wait).
     #[test]
     fn test_recv_i32_without_budget_outlasts_service_io_timeout() {
         let (client, mut server) = UnixStream::pair().unwrap();
-        // Same static timeout `ServiceConnection::connect` sets.
-        client.set_read_timeout(Some(SERVICE_IO_TIMEOUT)).unwrap();
 
         let feeder = std::thread::spawn(move || {
+            let mut request = [0u8; 4];
+            server.read_exact(&mut request).unwrap();
             std::thread::sleep(SERVICE_IO_TIMEOUT + Duration::from_millis(500));
             let _ = server.write_all(&PROP_SUCCESS.to_ne_bytes());
             // Keep the socket open until the client has read the reply.
@@ -943,6 +947,7 @@ mod tests {
         });
 
         let mut conn = ServiceConnection { stream: client };
+        conn.send(&[0u8; 4]).unwrap();
         let res = conn.recv_i32(None).expect("late reply must be returned");
         assert_eq!(res, PROP_SUCCESS);
         drop(conn);

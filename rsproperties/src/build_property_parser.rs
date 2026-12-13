@@ -228,19 +228,14 @@ pub fn load_properties_from_file_with(
     properties: &mut HashMap<String, String>,
     mut accept: impl FnMut(&str, &str) -> bool,
 ) -> Result<PropFileOutcome> {
-    let mut visited = HashSet::new();
-    let mut loads = 0u32;
-    let mut expanded_bytes = 0usize;
-    load_properties_impl(
-        filename,
-        filter,
+    LoadPass {
         properties,
-        0,
-        &mut visited,
-        &mut loads,
-        &mut expanded_bytes,
-        &mut accept,
-    )
+        visited: HashSet::new(),
+        loads: 0,
+        expanded_bytes: 0,
+        accept: &mut accept,
+    }
+    .load(filename, filter, 0)
 }
 
 /// What [`load_properties_from_file`] or
@@ -339,81 +334,280 @@ fn expand_props(raw: &str, properties: &HashMap<String, String>) -> Option<Strin
     Some(out)
 }
 
-// Recursion state (depth/visited/loads/expanded_bytes) and the caller's
-// entry check travel with every call; a params struct would be
-// re-destructured at each of the three call sites for no clarity gain.
-// `accept` is `dyn` so the recursion is compiled once, not once per
-// closure type.
-#[allow(clippy::too_many_arguments)]
-fn load_properties_impl(
-    filename: &Path,
-    filter: Option<&str>,
-    properties: &mut HashMap<String, String>,
-    depth: u8,
-    visited: &mut HashSet<PathBuf>,
-    loads: &mut u32,
-    expanded_bytes: &mut usize,
-    accept: &mut dyn FnMut(&str, &str) -> bool,
-) -> Result<PropFileOutcome> {
-    if depth > MAX_IMPORT_DEPTH {
-        // `Parse`, not `LimitExceeded`: the import call site swallows this
-        // (log + skip, AOSP parity) — only the *global* loads budget below
-        // aborts the pass.
-        return Err(Error::Parse(format!(
-            "import nesting deeper than {MAX_IMPORT_DEPTH} levels at {filename:?}"
-        )));
-    }
-    // The stack-based cycle cut permits duplicate loads by design; this
-    // budget is what keeps that from amplifying exponentially.
-    // `LimitExceeded` is load-bearing: the import call site uses the
-    // variant to tell "abort the whole pass" from per-import failures.
-    *loads += 1;
-    if *loads > MAX_TOTAL_LOADS {
-        return Err(Error::LimitExceeded(format!(
+/// The state one [`load_properties_from_file_with`] call shares across the
+/// root file and every import it reaches. What differs per file (path,
+/// filter, import depth) is passed to [`LoadPass::load`] instead, so a
+/// nested load needs nothing restored when it returns.
+struct LoadPass<'a> {
+    /// The caller's map: entries are added and overridden in file order.
+    properties: &'a mut HashMap<String, String>,
+    /// Canonical paths of the unfiltered loads on the current import
+    /// stack (see [`LoadPass::load`]).
+    visited: HashSet<PathBuf>,
+    /// File loads so far, against [`MAX_TOTAL_LOADS`].
+    loads: u32,
+    /// Bytes of expanded values so far, against [`MAX_EXPANDED_BYTES`].
+    expanded_bytes: usize,
+    /// The caller's entry check. `dyn` so the recursion is compiled once,
+    /// not once per closure type.
+    accept: &'a mut dyn FnMut(&str, &str) -> bool,
+}
+
+impl LoadPass<'_> {
+    /// Loads `filename` at import nesting `depth` (0 for the root file):
+    /// the depth, load-count and cycle checks, then [`Self::load_body`].
+    fn load(
+        &mut self,
+        filename: &Path,
+        filter: Option<&str>,
+        depth: u8,
+    ) -> Result<PropFileOutcome> {
+        if depth > MAX_IMPORT_DEPTH {
+            // `Parse`, not `LimitExceeded`: the import call site swallows this
+            // (log + skip, AOSP parity) — only the *global* loads budget below
+            // aborts the pass.
+            return Err(Error::Parse(format!(
+                "import nesting deeper than {MAX_IMPORT_DEPTH} levels at {filename:?}"
+            )));
+        }
+        // The stack-based cycle cut permits duplicate loads by design; this
+        // budget is what keeps that from amplifying exponentially.
+        // `LimitExceeded` is load-bearing: the import call site uses the
+        // variant to tell "abort the whole pass" from per-import failures.
+        self.loads += 1;
+        if self.loads > MAX_TOTAL_LOADS {
+            return Err(Error::LimitExceeded(format!(
             "more than {MAX_TOTAL_LOADS} file loads in one pass (import amplification) at {filename:?}"
         )));
+        }
+
+        // Canonicalize so `a.prop`, `./a.prop`, and a path through a symlinked
+        // directory compare equal on the import stack (a symlink as the last
+        // component fails the `O_NOFOLLOW` open in `open_prop_file`); fall back
+        // to the raw path when canonicalization fails (e.g. the file doesn't
+        // exist — the open below reports that).
+        //
+        // `visited` is a recursion *stack*, not a load-once set: the entry is
+        // removed again before returning. Only genuine cycles through
+        // unfiltered imports are cut (see the `filtered` exemption below) — a file
+        // imported twice from different places is re-applied each time, like
+        // AOSP init's `LoadProperties` (which has no dedup at all), so
+        // re-imports keep their last-wins effect on earlier overrides.
+        let canonical = std::fs::canonicalize(filename).unwrap_or_else(|_| filename.to_path_buf());
+        // A filtered load never processes `import` lines (AOSP `flen == 0`
+        // condition, mirrored in `load_body`), so it cannot recurse
+        // and is exempt from the cycle check: AOSP re-applies a filtered import
+        // of a file that is still being loaded higher up the stack.
+        let filtered = filter.is_some_and(|f| !f.is_empty());
+        if !filtered && !self.visited.insert(canonical.clone()) {
+            warn!("{filename:?} is already being loaded (import cycle) — skipping");
+            // Only an import gets here (the stack is empty for the root
+            // file), and the import call site does not read the outcome.
+            return Ok(PropFileOutcome::Loaded);
+        }
+        // From here on every exit must pop the stack entry; wrap the body so
+        // one removal covers all paths.
+        let result = self.load_body(filename, filter, depth);
+        if !filtered {
+            self.visited.remove(&canonical);
+        }
+        result
     }
 
-    // Canonicalize so `a.prop`, `./a.prop`, and a path through a symlinked
-    // directory compare equal on the import stack (a symlink as the last
-    // component fails the `O_NOFOLLOW` open in `open_prop_file`); fall back
-    // to the raw path when canonicalization fails (e.g. the file doesn't
-    // exist — the open below reports that).
-    //
-    // `visited` is a recursion *stack*, not a load-once set: the entry is
-    // removed again before returning. Only genuine cycles through
-    // unfiltered imports are cut (see the `filtered` exemption below) — a file
-    // imported twice from different places is re-applied each time, like
-    // AOSP init's `LoadProperties` (which has no dedup at all), so
-    // re-imports keep their last-wins effect on earlier overrides.
-    let canonical = std::fs::canonicalize(filename).unwrap_or_else(|_| filename.to_path_buf());
-    // A filtered load never processes `import` lines (AOSP `flen == 0`
-    // condition, mirrored in `load_properties_body`), so it cannot recurse
-    // and is exempt from the cycle check: AOSP re-applies a filtered import
-    // of a file that is still being loaded higher up the stack.
-    let filtered = filter.is_some_and(|f| !f.is_empty());
-    if !filtered && !visited.insert(canonical.clone()) {
-        warn!("{filename:?} is already being loaded (import cycle) — skipping");
-        // Only an import gets here (the stack is empty for the root
-        // file), and the import call site does not read the outcome.
-        return Ok(PropFileOutcome::Loaded);
+    /// Reads `filename` line by line into `properties`, loading each
+    /// `import` with [`Self::load`] at `depth + 1`.
+    fn load_body(
+        &mut self,
+        filename: &Path,
+        filter: Option<&str>,
+        depth: u8,
+    ) -> Result<PropFileOutcome> {
+        let file = match open_prop_file(filename)? {
+            Ok(file) => file,
+            Err(mode) => return Ok(PropFileOutcome::SkippedWritable { mode }),
+        };
+        let mut reader = BufReader::new(file);
+        let filter = filter.filter(|s| !s.is_empty());
+
+        // Read raw bytes per line instead of `lines()`: a single non-UTF-8 byte
+        // anywhere in the file (even in a comment) would otherwise abort the
+        // whole load with an `InvalidData` I/O error.
+        let mut raw_line = Vec::new();
+        let mut line_count = 0usize;
+        loop {
+            // Lazy context: this runs per line — the closure only allocates on
+            // the error path.
+            let (read, truncated) = read_bounded_line(&mut reader, &mut raw_line)
+                .with_context_location(|| {
+                    format!("Failed to read line {} of {filename:?}", line_count + 1)
+                })?;
+            if read == 0 {
+                break;
+            }
+            line_count += 1;
+            if truncated {
+                warn!(
+                "Line {line_count} of {filename:?}: skipping line longer than {MAX_LINE_LEN} bytes"
+            );
+                continue;
+            }
+
+            let Ok(line) = std::str::from_utf8(&raw_line) else {
+                warn!("Line {line_count} of {filename:?}: skipping non-UTF-8 line");
+                continue;
+            };
+            let line = line.trim_matches(is_c_space);
+
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+
+            if filter.is_none() {
+                if let Some(import_rest) = line.strip_prefix("import ") {
+                    // AOSP `LoadProperties` splits `import <path> [<filter>]` at
+                    // the first space after the path and forwards the filter to
+                    // the nested load. Treating the whole rest as the path made
+                    // every filtered import fail to open (ENOENT) and get
+                    // skipped. An empty filter is mapped to `None` by the
+                    // nested `load_body`.
+                    let import_rest = import_rest.trim_start_matches(is_c_space);
+                    let (import_path, import_filter) = match import_rest.split_once(' ') {
+                        Some((path, filter)) => (path, Some(filter.trim_start_matches(is_c_space))),
+                        None => (import_rest, None),
+                    };
+                    // AOSP parity: resolve and load the import, but never let a
+                    // broken import discard the rest of this file.
+                    match expand_props(import_path, self.properties) {
+                    Some(expanded) => {
+                        if let Err(e) =
+                            self.load(Path::new(&expanded), import_filter, depth + 1)
+                        {
+                            // A *global* budget exhaustion is not a broken
+                            // import — swallowing it would keep walking the
+                            // rest of the tree with cheap per-import
+                            // failures and report overall success on a
+                            // truncated load. Abort the pass loudly.
+                            // Branch on the error variant itself, not on
+                            // re-inspecting the counter: post-state
+                            // inference would silently misclassify errors
+                            // if the increment ever moved.
+                            if matches!(e, Error::LimitExceeded(_)) {
+                                return Err(e);
+                            }
+                            warn!(
+                                "Line {line_count} of {filename:?}: couldn't load import {expanded:?}: {e}"
+                            );
+                        }
+                    }
+                    None => warn!(
+                        "Line {line_count} of {filename:?}: couldn't expand import path {import_path:?}"
+                    ),
+                }
+                    continue;
+                }
+            }
+
+            let (key, value) = match line.find('=') {
+                // Value end: already trimmed with the line, like AOSP (which
+                // trims only the value start after splitting at `=`).
+                Some(pos) => (
+                    line[..pos].trim_end_matches(is_c_space),
+                    line[pos + 1..].trim_start_matches(is_c_space),
+                ),
+                None => continue,
+            };
+
+            // `=value` produces an empty key; it would silently occupy a map
+            // slot no valid property name can ever address.
+            if key.is_empty() {
+                warn!("Line {line_count} of {filename:?}: ignoring entry with empty key");
+                continue;
+            }
+
+            if let Some(filter) = filter {
+                if let Some(prefix) = filter.strip_suffix('*') {
+                    if !key.starts_with(prefix) {
+                        continue;
+                    }
+                } else if key != filter {
+                    continue;
+                }
+            }
+
+            if key.starts_with("ctl.") || key == "sys.powerctl" || key == RESTORECON_PROPERTY {
+                error!("Line {line_count} of {filename:?}: Ignoring disallowed property {key:?} with special meaning");
+                continue;
+            }
+
+            // AOSP `LoadProperties` passes the value through `ExpandProps`
+            // before `CheckPermissions` and drops the entry when that fails,
+            // so the checks and the map see the expanded value. A value
+            // without `$` expands to itself. The value stays out of the log
+            // (AOSP logs it).
+            let value: Cow<'_, str> = if value.contains('$') {
+                match expand_props(value, self.properties) {
+                    Some(expanded) => {
+                        // A pass budget like `loads`: aborting reports the
+                        // truncated load instead of dropping every later
+                        // expanded entry with a log line each.
+                        self.expanded_bytes += expanded.len();
+                        if self.expanded_bytes > MAX_EXPANDED_BYTES {
+                            return Err(Error::LimitExceeded(format!(
+                            "expanded values longer than {MAX_EXPANDED_BYTES} bytes in total in one pass at line {line_count} of {filename:?}"
+                        )));
+                        }
+                        Cow::Owned(expanded)
+                    }
+                    None => {
+                        error!(
+                        "Line {line_count} of {filename:?}: dropping property {key:?}: couldn't expand its value"
+                    );
+                        continue;
+                    }
+                }
+            } else {
+                Cow::Borrowed(value)
+            };
+
+            // AOSP `LoadProperties` drops a line whose key fails
+            // `IsLegalPropertyName` (first step of `CheckPermissions`); such a
+            // key could be stored but never `set` again.
+            if let Err(e) = crate::wire::validate_property_name(key) {
+                warn!("Line {line_count} of {filename:?}: ignoring illegal property name: {e}");
+                continue;
+            }
+
+            // The rest of AOSP `CheckPermissions` (the SELinux and type
+            // checks), as far as the caller supplies it. Before the map is
+            // touched: a refused entry leaves an earlier value of the name in
+            // place, like AOSP.
+            if !(self.accept)(key, &value) {
+                warn!(
+                "Line {line_count} of {filename:?}: dropping property {key:?}: refused by the caller's check"
+            );
+                continue;
+            }
+
+            // Values stay out of the log, like every other log site that sees
+            // one (they may carry tokens or device identifiers). Warn only when
+            // the value actually changes, like AOSP `LoadProperties`: a
+            // re-applied duplicate `import` is not an override.
+            match self.properties.get_mut(key) {
+                Some(old) if *old != *value => {
+                    *old = value.into_owned();
+                    warn!(
+                        "Line {line_count} of {filename:?}: Overriding previous property {key:?}"
+                    );
+                }
+                Some(_) => {}
+                None => {
+                    self.properties.insert(key.to_string(), value.into_owned());
+                }
+            }
+        }
+
+        Ok(PropFileOutcome::Loaded)
     }
-    // From here on every exit must pop the stack entry; wrap the body so
-    // one removal covers all paths.
-    let result = load_properties_body(
-        filename,
-        filter,
-        properties,
-        depth,
-        visited,
-        loads,
-        expanded_bytes,
-        accept,
-    );
-    if !filtered {
-        visited.remove(&canonical);
-    }
-    result
 }
 
 /// Opens a prop file the way AOSP init's `ReadFile` does
@@ -454,209 +648,6 @@ fn open_prop_file(filename: &Path) -> Result<std::result::Result<File, u32>> {
     Ok(Ok(file))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn load_properties_body(
-    filename: &Path,
-    filter: Option<&str>,
-    properties: &mut HashMap<String, String>,
-    depth: u8,
-    visited: &mut HashSet<PathBuf>,
-    loads: &mut u32,
-    expanded_bytes: &mut usize,
-    accept: &mut dyn FnMut(&str, &str) -> bool,
-) -> Result<PropFileOutcome> {
-    let file = match open_prop_file(filename)? {
-        Ok(file) => file,
-        Err(mode) => return Ok(PropFileOutcome::SkippedWritable { mode }),
-    };
-    let mut reader = BufReader::new(file);
-    let filter = filter.filter(|s| !s.is_empty());
-
-    // Read raw bytes per line instead of `lines()`: a single non-UTF-8 byte
-    // anywhere in the file (even in a comment) would otherwise abort the
-    // whole load with an `InvalidData` I/O error.
-    let mut raw_line = Vec::new();
-    let mut line_count = 0usize;
-    loop {
-        // Lazy context: this runs per line — the closure only allocates on
-        // the error path.
-        let (read, truncated) = read_bounded_line(&mut reader, &mut raw_line)
-            .with_context_location(|| {
-                format!("Failed to read line {} of {filename:?}", line_count + 1)
-            })?;
-        if read == 0 {
-            break;
-        }
-        line_count += 1;
-        if truncated {
-            warn!(
-                "Line {line_count} of {filename:?}: skipping line longer than {MAX_LINE_LEN} bytes"
-            );
-            continue;
-        }
-
-        let Ok(line) = std::str::from_utf8(&raw_line) else {
-            warn!("Line {line_count} of {filename:?}: skipping non-UTF-8 line");
-            continue;
-        };
-        let line = line.trim_matches(is_c_space);
-
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-
-        if filter.is_none() {
-            if let Some(import_rest) = line.strip_prefix("import ") {
-                // AOSP `LoadProperties` splits `import <path> [<filter>]` at
-                // the first space after the path and forwards the filter to
-                // the nested load. Treating the whole rest as the path made
-                // every filtered import fail to open (ENOENT) and get
-                // skipped. An empty filter is mapped to `None` by the
-                // nested `load_properties_body`.
-                let import_rest = import_rest.trim_start_matches(is_c_space);
-                let (import_path, import_filter) = match import_rest.split_once(' ') {
-                    Some((path, filter)) => (path, Some(filter.trim_start_matches(is_c_space))),
-                    None => (import_rest, None),
-                };
-                // AOSP parity: resolve and load the import, but never let a
-                // broken import discard the rest of this file.
-                match expand_props(import_path, properties) {
-                    Some(expanded) => {
-                        if let Err(e) = load_properties_impl(
-                            Path::new(&expanded),
-                            import_filter,
-                            properties,
-                            depth + 1,
-                            visited,
-                            loads,
-                            expanded_bytes,
-                            accept,
-                        ) {
-                            // A *global* budget exhaustion is not a broken
-                            // import — swallowing it would keep walking the
-                            // rest of the tree with cheap per-import
-                            // failures and report overall success on a
-                            // truncated load. Abort the pass loudly.
-                            // Branch on the error variant itself, not on
-                            // re-inspecting the counter: post-state
-                            // inference would silently misclassify errors
-                            // if the increment ever moved.
-                            if matches!(e, Error::LimitExceeded(_)) {
-                                return Err(e);
-                            }
-                            warn!(
-                                "Line {line_count} of {filename:?}: couldn't load import {expanded:?}: {e}"
-                            );
-                        }
-                    }
-                    None => warn!(
-                        "Line {line_count} of {filename:?}: couldn't expand import path {import_path:?}"
-                    ),
-                }
-                continue;
-            }
-        }
-
-        let (key, value) = match line.find('=') {
-            // Value end: already trimmed with the line, like AOSP (which
-            // trims only the value start after splitting at `=`).
-            Some(pos) => (
-                line[..pos].trim_end_matches(is_c_space),
-                line[pos + 1..].trim_start_matches(is_c_space),
-            ),
-            None => continue,
-        };
-
-        // `=value` produces an empty key; it would silently occupy a map
-        // slot no valid property name can ever address.
-        if key.is_empty() {
-            warn!("Line {line_count} of {filename:?}: ignoring entry with empty key");
-            continue;
-        }
-
-        if let Some(filter) = filter {
-            if let Some(prefix) = filter.strip_suffix('*') {
-                if !key.starts_with(prefix) {
-                    continue;
-                }
-            } else if key != filter {
-                continue;
-            }
-        }
-
-        if key.starts_with("ctl.") || key == "sys.powerctl" || key == RESTORECON_PROPERTY {
-            error!("Line {line_count} of {filename:?}: Ignoring disallowed property {key:?} with special meaning");
-            continue;
-        }
-
-        // AOSP `LoadProperties` passes the value through `ExpandProps`
-        // before `CheckPermissions` and drops the entry when that fails,
-        // so the checks and the map see the expanded value. A value
-        // without `$` expands to itself. The value stays out of the log
-        // (AOSP logs it).
-        let value: Cow<'_, str> = if value.contains('$') {
-            match expand_props(value, properties) {
-                Some(expanded) => {
-                    // A pass budget like `loads`: aborting reports the
-                    // truncated load instead of dropping every later
-                    // expanded entry with a log line each.
-                    *expanded_bytes += expanded.len();
-                    if *expanded_bytes > MAX_EXPANDED_BYTES {
-                        return Err(Error::LimitExceeded(format!(
-                            "expanded values longer than {MAX_EXPANDED_BYTES} bytes in total in one pass at line {line_count} of {filename:?}"
-                        )));
-                    }
-                    Cow::Owned(expanded)
-                }
-                None => {
-                    error!(
-                        "Line {line_count} of {filename:?}: dropping property {key:?}: couldn't expand its value"
-                    );
-                    continue;
-                }
-            }
-        } else {
-            Cow::Borrowed(value)
-        };
-
-        // AOSP `LoadProperties` drops a line whose key fails
-        // `IsLegalPropertyName` (first step of `CheckPermissions`); such a
-        // key could be stored but never `set` again.
-        if let Err(e) = crate::wire::validate_property_name(key) {
-            warn!("Line {line_count} of {filename:?}: ignoring illegal property name: {e}");
-            continue;
-        }
-
-        // The rest of AOSP `CheckPermissions` (the SELinux and type
-        // checks), as far as the caller supplies it. Before the map is
-        // touched: a refused entry leaves an earlier value of the name in
-        // place, like AOSP.
-        if !accept(key, &value) {
-            warn!(
-                "Line {line_count} of {filename:?}: dropping property {key:?}: refused by the caller's check"
-            );
-            continue;
-        }
-
-        // Values stay out of the log, like every other log site that sees
-        // one (they may carry tokens or device identifiers). Warn only when
-        // the value actually changes, like AOSP `LoadProperties`: a
-        // re-applied duplicate `import` is not an override.
-        match properties.get_mut(key) {
-            Some(old) if *old != *value => {
-                *old = value.into_owned();
-                warn!("Line {line_count} of {filename:?}: Overriding previous property {key:?}");
-            }
-            Some(_) => {}
-            None => {
-                properties.insert(key.to_string(), value.into_owned());
-            }
-        }
-    }
-
-    Ok(PropFileOutcome::Loaded)
-}
-
 #[cfg(test)]
 mod tests {
     #[cfg(not(target_os = "android"))]
@@ -666,7 +657,7 @@ mod tests {
     #[test]
     fn test_load_properties_from_file() {
         let tmp = TempDir::new("rsprops_fixture_test");
-        let file = crate::test_support::copy_android_fixture("system_build.prop", &tmp.0);
+        let file = crate::test_support::copy_android_fixture("system_build.prop", tmp.path());
         let mut properties = HashMap::new();
         load(&file, &mut properties);
         assert_eq!(
@@ -689,23 +680,7 @@ mod tests {
     /// Removes the directory when dropped, so a failing assert doesn't
     /// leave temp litter behind.
     #[cfg(not(target_os = "android"))]
-    struct TempDir(PathBuf);
-
-    #[cfg(not(target_os = "android"))]
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("{label}_{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    #[cfg(not(target_os = "android"))]
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).ok();
-        }
-    }
+    use crate::test_support::FixtureDir as TempDir;
 
     /// `File::create` with mode 0644: under a umask such as 002 a plain
     /// `File::create` leaves the group-write bit, and the loader skips such
@@ -732,7 +707,7 @@ mod tests {
     fn test_trim_is_c_isspace_only() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_trim_test");
-        let path = tmp.0.join("trim.prop");
+        let path = tmp.path().join("trim.prop");
         {
             let mut f = create_prop(&path).unwrap();
             writeln!(f, "ro.nbsp.value=foo\u{a0}").unwrap();
@@ -772,7 +747,7 @@ mod tests {
     fn test_symlinked_prop_file_is_refused() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_symlink_test");
-        let dir = &tmp.0;
+        let dir = tmp.path();
         let target = dir.join("target.prop");
         writeln!(create_prop(&target).unwrap(), "from.target=1").unwrap();
         let link = dir.join("link.prop");
@@ -809,7 +784,7 @@ mod tests {
         use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new("rsprops_writable_test");
-        let dir = &tmp.0;
+        let dir = tmp.path();
         let set_mode = |path: &Path, mode: u32| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
         };
@@ -858,7 +833,7 @@ mod tests {
     fn test_import_recursion_and_expansion() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_import_test");
-        let dir = &tmp.0;
+        let dir = tmp.path();
 
         let imported = dir.join("imported.prop");
         writeln!(create_prop(&imported).unwrap(), "from.import=1").unwrap();
@@ -888,7 +863,7 @@ mod tests {
     fn test_duplicate_import_reapplies_last_wins() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_lastwins_test");
-        let dir = &tmp.0;
+        let dir = tmp.path();
 
         let overlay = dir.join("overlay.prop");
         writeln!(create_prop(&overlay).unwrap(), "key=from_overlay").unwrap();
@@ -917,7 +892,7 @@ mod tests {
     fn test_accept_is_called_per_entry_before_the_map_changes() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_accept_test");
-        let dir = &tmp.0;
+        let dir = tmp.path();
 
         let imported = dir.join("imported.prop");
         writeln!(
@@ -1024,7 +999,7 @@ mod tests {
     fn test_values_are_expanded_before_the_checks() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_value_expansion_test");
-        let root = tmp.0.join("root.prop");
+        let root = tmp.path().join("root.prop");
         writeln!(
             create_prop(&root).unwrap(),
             "debug.rsp.plain=abc\n\
@@ -1111,7 +1086,7 @@ mod tests {
     fn test_chained_expansion_stops_at_the_line_bound() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_expansion_bound_test");
-        let root = tmp.0.join("root.prop");
+        let root = tmp.path().join("root.prop");
         let seed = "a".repeat(MAX_LINE_LEN / 2 + 1);
         {
             let mut f = create_prop(&root).unwrap();
@@ -1136,8 +1111,8 @@ mod tests {
     fn test_expanded_values_are_bounded_per_pass() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_expansion_budget_test");
-        let root = tmp.0.join("root.prop");
-        let child = tmp.0.join("child.prop");
+        let root = tmp.path().join("root.prop");
+        let child = tmp.path().join("child.prop");
         let seed = "a".repeat(MAX_LINE_LEN - 100);
         let fit = MAX_EXPANDED_BYTES / seed.len();
         // The root's expansions use part of the budget, so the child
@@ -1180,7 +1155,7 @@ mod tests {
     fn test_import_with_filter() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_import_filter_test");
-        let dir = &tmp.0;
+        let dir = tmp.path();
 
         let vendor = dir.join("vendor.prop");
         writeln!(
@@ -1232,7 +1207,7 @@ mod tests {
     fn test_import_cycle_is_cut() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_cycle_test");
-        let dir = &tmp.0;
+        let dir = tmp.path();
 
         let a = dir.join("a.prop");
         let b = dir.join("b.prop");
@@ -1253,7 +1228,7 @@ mod tests {
     fn test_filtered_reimport_of_ancestor_is_applied() {
         use std::io::Write;
         let tmp = TempDir::new("rsprops_filtered_reimport_test");
-        let dir = &tmp.0;
+        let dir = tmp.path();
 
         let a = dir.join("a.prop");
         let b = dir.join("b.prop");

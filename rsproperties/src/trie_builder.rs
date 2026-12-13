@@ -56,66 +56,43 @@ impl TrieBuilderNode {
         }
     }
 
-    fn set_context(&mut self, context: Rc<str>) {
+    fn set_context_and_type(&mut self, context: Rc<str>, rtype: Rc<str>) {
         self.property_entry.context = Some(context);
-    }
-
-    fn set_rtype(&mut self, rtype: Rc<str>) {
         self.property_entry.rtype = Some(rtype);
     }
+}
 
-    /// `name` is the trie-level key (the last segment); `full_name` is the
-    /// caller's complete property name, used for diagnostics — an error
-    /// naming only the segment ("already exists for 'b'") is useless for
-    /// locating the offending `a.b` line. AOSP reports the full name here
-    /// too.
-    fn add_exact_match_context(
-        &mut self,
-        name: Rc<str>,
-        context: Rc<str>,
-        rtype: Rc<str>,
-        full_name: &str,
-    ) -> Result<()> {
-        let entry = PropertyEntryBuilder {
-            name,
-            context: Some(context),
-            rtype: Some(rtype),
-        };
-
-        if self.exact_matches.insert(entry) {
-            Ok(())
-        } else {
-            error!("Exact match already exists for {full_name:?}");
-            Err(Error::FileValidation(format!(
-                "Exact match already exists for {full_name:?}"
-            )))
-        }
+/// Inserts an exact-match or prefix entry into `set`; `kind` ("Exact
+/// match" or "Prefix") names the set in the duplicate error.
+///
+/// `name` is the trie-level key (the last segment); `full_name` is the
+/// caller's complete property name, used for diagnostics — an error
+/// naming only the segment ("already exists for 'b'") is useless for
+/// locating the offending `a.b` line. AOSP reports the full name here too.
+fn add_entry(
+    set: &mut HashSet<PropertyEntryBuilder>,
+    kind: &str,
+    name: Rc<str>,
+    context: Rc<str>,
+    rtype: Rc<str>,
+    full_name: &str,
+) -> Result<()> {
+    let entry = PropertyEntryBuilder {
+        name,
+        context: Some(context),
+        rtype: Some(rtype),
+    };
+    if set.insert(entry) {
+        Ok(())
+    } else {
+        error!("{kind} already exists for {full_name:?}");
+        Err(Error::FileValidation(format!(
+            "{kind} already exists for {full_name:?}"
+        )))
     }
+}
 
-    /// See [`Self::add_exact_match_context`] for the `full_name` contract.
-    fn add_prefix_context(
-        &mut self,
-        name: Rc<str>,
-        context: Rc<str>,
-        rtype: Rc<str>,
-        full_name: &str,
-    ) -> Result<()> {
-        let entry = PropertyEntryBuilder {
-            name,
-            context: Some(context),
-            rtype: Some(rtype),
-        };
-
-        if self.prefixes.insert(entry) {
-            Ok(())
-        } else {
-            error!("Prefix already exists for {full_name:?}");
-            Err(Error::FileValidation(format!(
-                "Prefix already exists for {full_name:?}"
-            )))
-        }
-    }
-
+impl TrieBuilderNode {
     fn context(&self) -> Option<&str> {
         self.property_entry.context.as_deref()
     }
@@ -153,7 +130,15 @@ pub(crate) struct TrieBuilder {
 }
 
 impl TrieBuilder {
-    pub(crate) fn new(default_context: &str, default_type: &str) -> Self {
+    /// A builder whose root carries the defaults. The defaults are interned
+    /// here, not through [`Self::add_to_trie`], so they get the same
+    /// interior-NUL check: without it a NUL default reaches the string
+    /// table and later fails as a misleading "serializer invariant
+    /// violation" instead of an input error.
+    pub(crate) fn new(default_context: &str, default_type: &str) -> Result<Self> {
+        crate::wire::validate_no_interior_nul("default context", default_context)?;
+        crate::wire::validate_no_interior_nul("default type", default_type)?;
+
         let mut contexts = BTreeSet::new();
         let mut types = BTreeSet::new();
 
@@ -164,14 +149,13 @@ impl TrieBuilder {
         types.insert(Rc::clone(&rtypes));
 
         let mut root = TrieBuilderNode::new(Rc::from("root"));
-        root.set_context(context);
-        root.set_rtype(rtypes);
+        root.set_context_and_type(context, rtypes);
 
-        TrieBuilder {
+        Ok(TrieBuilder {
             root,
             contexts,
             types,
-        }
+        })
     }
 
     pub(crate) fn add_to_trie(
@@ -185,9 +169,8 @@ impl TrieBuilder {
         // strings; an interior NUL desyncs the recorded lengths from what
         // NUL-scanning readers see (exact-match lookups of the truncated
         // prefix would resolve to this entry's context). This gate covers
-        // every per-entry string; the defaults, which bypass `add_to_trie`
-        // (interned directly by `TrieBuilder::new`), get the same check at
-        // `build_trie`'s entry.
+        // every per-entry string; the defaults, which bypass `add_to_trie`,
+        // get the same check in `TrieBuilder::new`.
         crate::wire::validate_no_interior_nul("property name", name)?;
         crate::wire::validate_no_interior_nul("context", context)?;
         crate::wire::validate_no_interior_nul("type", rtype)?;
@@ -272,9 +255,23 @@ impl TrieBuilder {
         // The three branches are mutually exclusive, so each can consume
         // `context`/`rtype` directly — no refcount traffic needed.
         if exact {
-            current_node.add_exact_match_context(last_name, context, rtype, name)?;
+            add_entry(
+                &mut current_node.exact_matches,
+                "Exact match",
+                last_name,
+                context,
+                rtype,
+                name,
+            )?;
         } else if !ends_with_dot {
-            current_node.add_prefix_context(last_name, context, rtype, name)?;
+            add_entry(
+                &mut current_node.prefixes,
+                "Prefix",
+                last_name,
+                context,
+                rtype,
+                name,
+            )?;
         } else {
             let child = current_node
                 .children
@@ -288,8 +285,7 @@ impl TrieBuilder {
                 )));
             }
 
-            child.set_context(context);
-            child.set_rtype(rtype);
+            child.set_context_and_type(context, rtype);
         }
 
         Ok(())

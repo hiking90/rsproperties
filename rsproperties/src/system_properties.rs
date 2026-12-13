@@ -18,12 +18,12 @@ use crate::contexts_serialized::ContextsSerialized;
 // property_area.rs [R-RO].
 use crate::area_watcher::AreaWatcher;
 use crate::property_area::{load_acquire, EntryOffset, SerialWord};
+use crate::property_info::{serial_is_dirty, serial_value_len};
 use crate::property_watcher::PropertyWatcher;
 use crate::wait_step::{drive, CreationWait, SerialWait, ValueWait, WaitOn};
 use crate::waiter::Waiter;
 
 pub(crate) use crate::wire::PROP_VALUE_MAX;
-pub(crate) const PROP_TREE_FILE: &str = "/dev/__properties__/property_info";
 
 /// Name prefix under which bionic looks up an appcompat override first
 /// (`system_properties.cpp` `APPCOMPAT_PREFIX`).
@@ -120,11 +120,6 @@ pub(crate) fn wait_forever<T>(mut wait: impl FnMut(&Deadline) -> Result<Option<T
             return Ok(out);
         }
     }
-}
-
-#[inline(always)]
-fn serial_dirty(serial: u32) -> bool {
-    (serial & 1) != 0
 }
 
 #[cfg(feature = "builder")]
@@ -408,14 +403,8 @@ impl SystemProperties {
     /// instead of the environment (tests cannot set the variable without
     /// racing the other tests of the process).
     fn new_ro(filename: &Path, appcompat_override: bool) -> Result<Self> {
-        let contexts = match ContextsSerialized::new_ro(filename, false) {
-            Ok(contexts) => contexts,
-            Err(e) => {
-                log::error!("Failed to load contexts from {filename:?}: {e}");
-                return Err(e);
-            }
-        };
-
+        let contexts = ContextsSerialized::new_ro(filename)
+            .inspect_err(|e| log::error!("Failed to load contexts from {filename:?}: {e}"))?;
         Ok(Self::with_contexts(contexts, appcompat_override))
     }
 
@@ -456,14 +445,8 @@ impl SystemProperties {
     /// header yet and fail to open the properties.
     #[cfg(feature = "builder")]
     pub fn new_area(dirname: &Path) -> Result<Self> {
-        let contexts = match ContextsSerialized::new_rw(dirname, None) {
-            Ok(contexts) => contexts,
-            Err(e) => {
-                log::error!("Failed to create area from {dirname:?}: {e}");
-                return Err(e);
-            }
-        };
-
+        let contexts = ContextsSerialized::new_rw(dirname, None)
+            .inspect_err(|e| log::error!("Failed to create area from {dirname:?}: {e}"))?;
         Ok(Self::with_contexts(contexts, false))
     }
 
@@ -474,14 +457,8 @@ impl SystemProperties {
     #[cfg(feature = "builder")]
     pub fn new_area_locked(lock: crate::AreaWriterLock) -> Result<Self> {
         let dir = lock.dir().to_path_buf();
-        let contexts = match ContextsSerialized::new_rw(&dir, Some(lock)) {
-            Ok(contexts) => contexts,
-            Err(e) => {
-                log::error!("Failed to create area from {dir:?}: {e}");
-                return Err(e);
-            }
-        };
-
+        let contexts = ContextsSerialized::new_rw(&dir, Some(lock))
+            .inspect_err(|e| log::error!("Failed to create area from {dir:?}: {e}"))?;
         Ok(Self::with_contexts(contexts, false))
     }
 
@@ -582,7 +559,7 @@ impl SystemProperties {
             // a writer is mid-update. Deferring UTF-8 validation until
             // *after* the serial re-check lets the retry loop absorb those
             // spurious decodes instead of bailing on `?`.
-            let bytes: &[u8] = if serial_dirty(serial) {
+            let bytes: &[u8] = if serial_is_dirty(serial) {
                 // The backup slot is shared per-area and may be rewritten by
                 // the *next* update the moment the current one completes, so
                 // it must be snapshotted into the stack buffer BEFORE the
@@ -592,7 +569,7 @@ impl SystemProperties {
                 // still hold the *old* value length, which is exactly the
                 // backup snapshot's length; clamp defends against a corrupt
                 // length field.
-                let len = ((serial >> 24) as usize).min(PROP_VALUE_MAX - 1);
+                let len = serial_value_len(serial).min(PROP_VALUE_MAX - 1);
                 pa.read_dirty_backup(&mut buf[..len])?;
                 &buf[..len]
             } else if let Some(bytes) = long_bytes {
@@ -665,6 +642,18 @@ impl SystemProperties {
     where
         F: FnOnce(&str) -> R,
     {
+        self.read_if_present(name, f)?
+            .ok_or_else(|| Error::NotFound(name.to_owned()))
+    }
+
+    /// [`Self::read_with`], with `Ok(None)` in place of
+    /// `Error::NotFound(name)` when the name's area has no such entry, so
+    /// that miss allocates nothing. A name that maps to no context is still
+    /// an error. For `get_or_else`, which falls back on any failure.
+    pub(crate) fn read_if_present<R, F>(&self, name: &str, f: F) -> Result<Option<R>>
+    where
+        F: FnOnce(&str) -> R,
+    {
         if let Some((guard, _, pi_offset)) = self.probe_override(name) {
             let pa = guard.property_area();
             // The override entry's own name decides long vs short: the
@@ -674,6 +663,7 @@ impl SystemProperties {
                 .and_then(|entry_name| {
                     self.read_with_callback(pa, pi_offset, entry_name.to_bytes(), f)
                 })
+                .map(Some)
                 .inspect_err(|e| log::error!("Failed to read override of {name:?}: {e}"));
         }
         let res = match self.contexts.prop_area_for_name(name) {
@@ -691,25 +681,18 @@ impl SystemProperties {
         };
         let pa = res.0.property_area();
 
-        match pa.find(name) {
-            Ok((_, pi_offset)) => {
-                match self.read_with_callback(pa, pi_offset, name.as_bytes(), f) {
-                    Ok(r) => Ok(r),
-                    Err(e) => {
-                        log::error!("Failed to read property {name:?}: {e}");
-                        Err(e)
-                    }
-                }
-            }
-            // Absence is the caller's normal fallback flow — no log. Every
-            // other failure (corrupt trie, bad name) is logged with the
-            // property name, same policy as the arms above.
-            Err(e @ Error::NotFound(_)) => Err(e),
-            Err(e) => {
-                log::error!("Failed to find {name:?} in property area: {e}");
-                Err(e)
-            }
-        }
+        // Absence (`Ok(None)`) is the caller's normal fallback flow — no
+        // log. Every other failure (corrupt trie) is logged with the
+        // property name, same policy as the arms above.
+        let Some((_, pi_offset)) = pa
+            .find(name)
+            .inspect_err(|e| log::error!("Failed to find {name:?} in property area: {e}"))?
+        else {
+            return Ok(None);
+        };
+        self.read_with_callback(pa, pi_offset, name.as_bytes(), f)
+            .map(Some)
+            .inspect_err(|e| log::error!("Failed to read property {name:?}: {e}"))
     }
 
     /// The override entry of `name` — its area's read guard, context index
@@ -722,9 +705,8 @@ impl SystemProperties {
             return None;
         }
         with_override_name(name, |override_name| {
-            let (guard, context_index) =
-                self.contexts.prop_area_for_name_quiet(override_name).ok()?;
-            let offset = guard.property_area().find(override_name).ok()?.1;
+            let (guard, context_index) = self.contexts.prop_area_for_name(override_name).ok()?;
+            let offset = guard.property_area().find(override_name).ok()??.1;
             Some((guard, context_index, offset))
         })
     }
@@ -835,11 +817,16 @@ impl SystemProperties {
     where
         F: FnMut(PropertyIndex) -> Result<()>,
     {
+        // One buffer for every area: `entry_offsets_at` refills it.
+        let mut offsets = Vec::new();
         for context_index in 0..self.contexts.context_count() {
-            let Some(offsets) = self.contexts.entry_offsets_at(context_index)? else {
+            if !self
+                .contexts
+                .entry_offsets_at(context_index, &mut offsets)?
+            {
                 continue;
-            };
-            for property_index in offsets {
+            }
+            for &property_index in &offsets {
                 f(PropertyIndex {
                     context_index,
                     property_index,
@@ -943,24 +930,19 @@ impl SystemProperties {
                 return Err(e);
             }
         };
-        let pa = res.0.property_area();
-        match pa.find(name) {
-            Ok(pi) => {
-                let index = PropertyIndex {
-                    context_index: res.1,
-                    property_index: pi.1,
-                    instance: self.instance,
-                };
-                Ok(Some(index))
-            }
-            // Only genuine absence maps to `None`. Lookup *failures* (bad
-            // name, corrupt mmap) must propagate — flattening them would
-            // send `set` down the `add` path, which is a silent no-op for
-            // existing names, turning a real error into a successful-looking
-            // write that never happened.
-            Err(Error::NotFound(_)) => Ok(None),
-            Err(e) => Err(e),
-        }
+        // Only genuine absence maps to `None`. Lookup *failures* (corrupt
+        // mmap) must propagate — flattening them would send `set` down the
+        // `add` path, which is a silent no-op for existing names, turning a
+        // real error into a successful-looking write that never happened.
+        Ok(res
+            .0
+            .property_area()
+            .find(name)?
+            .map(|(_, property_index)| PropertyIndex {
+                context_index: res.1,
+                property_index,
+                instance: self.instance,
+            }))
     }
 
     /// Set the value of a system property
@@ -993,17 +975,15 @@ impl SystemProperties {
     pub fn update(&mut self, index: PropertyIndex, value: &str) -> Result<()> {
         // Another instance's offsets address an unrelated layout.
         self.check_index(index)?;
-        let mut res = match self.contexts.prop_area_mut_with_index(index.context_index) {
-            Ok(res) => res,
-            Err(e) => {
+        let mut res = self
+            .contexts
+            .prop_area_mut_with_index(index.context_index)
+            .inspect_err(|e| {
                 log::error!(
-                    "Failed to get mutable property area for context {}: {}",
-                    index.context_index,
-                    e
-                );
-                return Err(e);
-            }
-        };
+                    "Failed to get mutable property area for context {}: {e}",
+                    index.context_index
+                )
+            })?;
         let mut pa = res.property_area_mut();
 
         // Inspect through `&pi` first: validate ro., snapshot backup into a
@@ -1015,12 +995,11 @@ impl SystemProperties {
         let backup_len = {
             let name = pa
                 .property_info_name(index.property_index)
-                .map_err(|e| {
+                .inspect_err(|e| {
                     log::error!(
                         "Failed to read property name for index {}: {e}",
                         index.property_index
-                    );
-                    e
+                    )
                 })?
                 .to_bytes();
             if name.starts_with(b"ro.") {
@@ -1061,10 +1040,7 @@ impl SystemProperties {
         // land before the dirty bit — `backup_and_apply_write` makes that
         // ordering structural (the entry writer is unreachable otherwise).
         pa.backup_and_apply_write(index.property_index, &backup_buf[..backup_len], value)
-            .map_err(|e| {
-                log::error!("Failed to update property value: {e}");
-                e
-            })?;
+            .inspect_err(|e| log::error!("Failed to update property value: {e}"))?;
 
         // The value is fully published at this point — from here on NOTHING
         // may early-return. A failure would misreport a completed update
@@ -1085,6 +1061,16 @@ impl SystemProperties {
             Err(e) => log::warn!("Failed to re-fetch property info for futex wake: {e}"),
         }
 
+        self.publish_global_change("");
+        Ok(())
+    }
+
+    /// Bumps the global serial and wakes its waiters, after an update or an
+    /// add has been published. Infallible: the change is already visible,
+    /// and a missed FUTEX_WAKE only delays waiters (see `update`).
+    /// `wake_failure_suffix` goes into the warning a failed wake logs.
+    #[cfg(feature = "builder")]
+    fn publish_global_change(&self, wake_failure_suffix: &str) {
         let serial_pa = self.contexts.serial_prop_area();
         // RMW: never on a PROT_READ mapping (property_area.rs [R-WRITE]).
         debug_assert!(self.contexts.serial_area_writable());
@@ -1093,10 +1079,8 @@ impl SystemProperties {
         serial_pa.serial().fetch_add(1, Ordering::Release);
 
         if let Err(e) = futex_wake(serial_pa.serial()) {
-            log::warn!("Failed to wake global serial futex: {e}");
+            log::warn!("Failed to wake global serial futex{wake_failure_suffix}: {e}");
         }
-
-        Ok(())
     }
 
     /// The type `property_info` records for `name` — the `property_contexts`
@@ -1122,34 +1106,20 @@ impl SystemProperties {
         // PROP_VALUE_MAX (stored as long properties).
         crate::wire::validate_value_len(name, value).inspect_err(|e| log::error!("{e}"))?;
 
-        let mut res = match self.contexts.prop_area_mut_for_name(name) {
-            Ok(res) => res,
-            Err(e) => {
-                log::error!("Failed to get mutable property area for {name:?}: {e}");
-                return Err(e);
-            }
-        };
-        let mut pa = res.0.property_area_mut();
+        let mut res = self
+            .contexts
+            .prop_area_mut_for_name(name)
+            .inspect_err(|e| {
+                log::error!("Failed to get mutable property area for {name:?}: {e}")
+            })?;
+        res.0
+            .property_area_mut()
+            .add(name, value)
+            .inspect_err(|e| log::error!("Failed to add property {name:?} to area: {e}"))?;
 
-        match pa.add(name, value) {
-            Ok(_) => {}
-            Err(e) => {
-                log::error!("Failed to add property {name:?} to area: {e}");
-                return Err(e);
-            }
-        }
-
-        let serial_pa = self.contexts.serial_prop_area();
-        // Atomic RMW: see note in `update`.
-        debug_assert!(self.contexts.serial_area_writable());
-        serial_pa.serial().fetch_add(1, Ordering::Release);
-
-        // See the wake-failure note in `update`: the property is already
-        // added and the serial bumped — report success.
-        if let Err(e) = futex_wake(serial_pa.serial()) {
-            log::warn!("Failed to wake global serial futex after adding property: {e}");
-        }
-
+        // The property is already added: report success whatever the wake
+        // does.
+        self.publish_global_change(" after adding property");
         Ok(())
     }
 
@@ -1209,7 +1179,7 @@ impl SystemProperties {
                 let guard = self.contexts.prop_area_with_index(idx.context_index)?;
                 let pi = guard.property_area().property_info(idx.property_index)?;
                 let serial = load_acquire(&pi.serial);
-                if !serial_dirty(serial) {
+                if !serial_is_dirty(serial) {
                     return Ok(serial);
                 }
                 // Clamp the final slice so the total bound is exact, and
@@ -1224,13 +1194,13 @@ impl SystemProperties {
                 }
                 let slice = Deadline::after(Some(remaining.min(DIRTY_SLICE)));
                 match futex_wait(&pi.serial, serial, &slice) {
-                    Ok(Some(s)) if !serial_dirty(s) => return Ok(s),
+                    Ok(Some(s)) if !serial_is_dirty(s) => return Ok(s),
                     // Still dirty (writer burst) or slice expired: drop the
                     // guard at the end of this iteration and re-acquire.
                     Ok(_) => {}
                     Err(e) => {
                         let current = load_acquire(&pi.serial);
-                        if serial_dirty(current) {
+                        if serial_is_dirty(current) {
                             log::warn!(
                                 "serial: futex wait failed ({e}); returning the dirty serial"
                             );

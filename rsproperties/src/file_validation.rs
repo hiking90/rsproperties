@@ -6,6 +6,19 @@
 
 use crate::errors::{Error, Result};
 
+/// The file's length as the `usize` to map. `metadata.len()` is `u64`; a
+/// plain `as usize` would truncate on 32-bit targets, letting a 2^32 + k
+/// byte file pass the minimum-size check of [`validate_file_metadata`] but
+/// map only k bytes, which desyncs the mapped size from the validated one.
+pub(crate) fn mapped_len(metadata: &std::fs::Metadata, path: &std::path::Path) -> Result<usize> {
+    usize::try_from(metadata.len()).map_err(|_| {
+        Error::FileValidation(format!(
+            "File too large to map on this platform: {} bytes in {path:?}",
+            metadata.len()
+        ))
+    })
+}
+
 /// Validates file metadata for system property files.
 ///
 /// Every build requires a regular file of at least `min_size` bytes with

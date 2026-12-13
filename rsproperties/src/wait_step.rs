@@ -70,6 +70,17 @@ pub(crate) trait WaitStep {
     fn name(&self) -> Option<&str>;
 }
 
+/// `r`, with the `Error::Context` "waiting for property {name:?}" when a
+/// wait reports a `name` ([`WaitStep::name`]). The context records the
+/// caller's location.
+#[track_caller]
+pub(crate) fn waiting_for<T>(r: Result<T>, name: Option<&str>) -> Result<T> {
+    match name {
+        Some(name) => r.with_context_location(|| format!("waiting for property {name:?}")),
+        None => r,
+    }
+}
+
 /// Runs `wait` to completion, blocking between steps: `Ok(Some(out))` when
 /// it is done, `Ok(None)` when `deadline` passes first. An
 /// `Error::Context` it adds records the caller's location.
@@ -81,13 +92,7 @@ pub(crate) fn drive<S: WaitStep>(mut wait: S, deadline: &Deadline) -> Result<Opt
             Step::Wait(w) => w,
         };
         let changed = wait.props().wait_word(on, old, deadline);
-        let changed = match wait.name() {
-            Some(name) => {
-                changed.with_context_location(|| format!("waiting for property {name:?}"))?
-            }
-            None => changed?,
-        };
-        let Some(new) = changed else {
+        let Some(new) = waiting_for(changed, wait.name())? else {
             return Ok(None);
         };
         if let Some(out) = wait.woke(new) {
@@ -157,10 +162,8 @@ impl WaitStep for CleanSerialWait<'_> {
     type Output = u32;
 
     fn step(&mut self) -> Result<Step<u32>> {
-        /// Bit 0 of a property serial: set during an update.
-        const DIRTY: u32 = 1;
         let word = self.props.serial_word(self.index)?;
-        Ok(if word & DIRTY == 0 {
+        Ok(if !crate::property_info::serial_is_dirty(word) {
             Step::Done(word)
         } else {
             Step::Wait(Wait {

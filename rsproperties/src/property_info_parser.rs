@@ -417,21 +417,28 @@ impl<'a> PropertyInfoArea<'a> {
     /// [`NO_INDEX`].
     #[cfg(feature = "builder")]
     fn context_at(&self, index: u32) -> Result<Option<&'a str>> {
-        if index == NO_INDEX {
-            return Ok(None);
-        }
-        let offset = self.context_offset(index as usize)?;
-        Ok(Some(self.cstr(offset)?.to_str()?))
+        self.table_str(index, |i| self.context_offset(i))
     }
 
     /// The type string at `index` of the types table, `None` for
     /// [`NO_INDEX`].
     #[cfg(feature = "builder")]
     fn type_at(&self, index: u32) -> Result<Option<&'a str>> {
+        self.table_str(index, |i| self.type_offset(i))
+    }
+
+    /// The string at `index` of a string table whose entry offsets
+    /// `offset_of` reads, `None` for [`NO_INDEX`].
+    #[cfg(feature = "builder")]
+    fn table_str(
+        &self,
+        index: u32,
+        offset_of: impl FnOnce(usize) -> Result<usize>,
+    ) -> Result<Option<&'a str>> {
         if index == NO_INDEX {
             return Ok(None);
         }
-        let offset = self.type_offset(index as usize)?;
+        let offset = offset_of(index as usize)?;
         Ok(Some(self.cstr(offset)?.to_str()?))
     }
 
@@ -440,41 +447,48 @@ impl<'a> PropertyInfoArea<'a> {
     }
 
     pub(crate) fn context_offset(&self, index: usize) -> Result<usize> {
-        // `contexts_offset` is untrusted file data — checked arithmetic so
-        // a corrupt value can't overflow (a debug-build panic on 32-bit).
-        let context_array_offset = (self.header().contexts_offset as usize)
-            .checked_add(size_of::<u32>())
-            .ok_or_else(|| {
-                Error::FileValidation(format!(
-                    "contexts_offset overflow: {}",
-                    self.header().contexts_offset
-                ))
-            })?;
-        let slice = self.u32_slice_from(context_array_offset, self.num_contexts())?;
-        let value = slice.get(index).ok_or_else(|| {
-            Error::FileValidation(format!(
-                "Context index {index} out of bounds: array length {} at offset {context_array_offset}",
-                slice.len()
-            ))
-        })?;
-        Ok(*value as _)
+        let header = self.header();
+        self.table_entry_offset(
+            header.contexts_offset,
+            self.num_contexts(),
+            index,
+            "contexts_offset",
+            "Context",
+        )
     }
 
     #[cfg(feature = "builder")]
     pub(crate) fn type_offset(&self, index: usize) -> Result<usize> {
-        // See `context_offset`: untrusted offset, checked arithmetic.
-        let type_array_offset = (self.header().types_offset as usize)
+        let header = self.header();
+        self.table_entry_offset(
+            header.types_offset,
+            self.num_types(),
+            index,
+            "types_offset",
+            "Type",
+        )
+    }
+
+    /// Entry `index` of a string table: the table at `table_offset` is a
+    /// `u32` count followed by `count` string offsets. `field` and `kind`
+    /// name the table in the errors.
+    fn table_entry_offset(
+        &self,
+        table_offset: u32,
+        count: usize,
+        index: usize,
+        field: &str,
+        kind: &str,
+    ) -> Result<usize> {
+        // `table_offset` is untrusted file data — checked arithmetic so a
+        // corrupt value can't overflow (a debug-build panic on 32-bit).
+        let array_offset = (table_offset as usize)
             .checked_add(size_of::<u32>())
-            .ok_or_else(|| {
-                Error::FileValidation(format!(
-                    "types_offset overflow: {}",
-                    self.header().types_offset
-                ))
-            })?;
-        let slice = self.u32_slice_from(type_array_offset, self.num_types())?;
+            .ok_or_else(|| Error::FileValidation(format!("{field} overflow: {table_offset}")))?;
+        let slice = self.u32_slice_from(array_offset, count)?;
         let value = slice.get(index).ok_or_else(|| {
             Error::FileValidation(format!(
-                "Type index {index} out of bounds: array length {} at offset {type_array_offset}",
+                "{kind} index {index} out of bounds: array length {} at offset {array_offset}",
                 slice.len()
             ))
         })?;
@@ -637,17 +651,12 @@ impl<'a> PropertyInfoArea<'a> {
             }
         }
 
-        // AOSP parity: upstream re-runs the prefix scan here even though
-        // the loop's final iteration already covered this node with the
-        // same arguments (same first match, same overwrite) — kept for
-        // behavioral parity with the reference walk, not because it can
-        // change the result.
-        self.check_prefix_match(
-            remaining_name,
-            &trie_node,
-            &mut return_context_index,
-            &mut return_type_index,
-        );
+        // AOSP `GetPropertyInfoIndexes` calls `CheckPrefixMatch` once more
+        // here. That call is the end-of-walk prefix scan of the first
+        // version (system/core d853f77ed), kept when 26eba2879 moved the
+        // scan into the loop. The loop's last iteration has already
+        // scanned this node with this `remaining_name`, and the scan
+        // writes the same first match again, so it is left out.
         (return_context_index, return_type_index)
     }
 
@@ -707,10 +716,6 @@ pub(crate) struct PropertyInfoAreaFile {
 }
 
 impl PropertyInfoAreaFile {
-    pub(crate) fn load_default_path() -> Result<Self> {
-        Self::load_path(Path::new(crate::system_properties::PROP_TREE_FILE))
-    }
-
     pub(crate) fn load_path(path: &Path) -> Result<Self> {
         // `O_NOFOLLOW` like AOSP `PropertyInfoAreaFile::LoadPath`: a
         // symlink as the last path component fails with `ELOOP` instead of
@@ -740,16 +745,9 @@ impl PropertyInfoAreaFile {
             cfg!(feature = "strict-file-validation"),
         )?;
 
-        // `metadata.len()` is u64; a plain `as usize` would truncate on
-        // 32-bit targets, letting a 2^32 + k byte file pass the minimum-
-        // size validation above but map only k bytes — turning `header()`'s
-        // validated-on-load invariant into a reachable panic.
-        let size = usize::try_from(metadata.len()).map_err(|_| {
-            Error::FileValidation(format!(
-                "File too large to map on this platform: {} bytes in {path:?}",
-                metadata.len()
-            ))
-        })?;
+        // A truncated size would turn `header()`'s validated-on-load
+        // invariant into a reachable panic.
+        let size = crate::file_validation::mapped_len(&metadata, path)?;
 
         let this = Self {
             mmap: ImmutableFileMap::open(file, size)?,
@@ -802,21 +800,16 @@ impl PropertyInfoAreaFile {
 /// `Ok(None)`, or the type of the entries that could be read.
 #[cfg(feature = "builder")]
 pub fn property_type_in_trie(trie: &[u8], name: &str) -> Result<Option<String>> {
-    use zerocopy::IntoBytes;
-
-    check_trie_len(trie)?;
-    let lookup = |bytes: &[u8]| -> Result<Option<String>> {
-        let area = PropertyInfoArea::new(bytes);
-        area.check_header(bytes.len(), format_args!("the trie bytes"))?;
-        Ok(area.property_type(name)?.map(str::to_owned))
-    };
-    if trie.as_ptr().align_offset(size_of::<u32>()) == 0 {
-        return lookup(trie);
+    if trie.as_ptr().align_offset(size_of::<u32>()) != 0 {
+        // The aligned copy, with the same checks in the same order.
+        return Ok(PropertyInfoTrie::new(trie)?
+            .property_type(name)?
+            .map(str::to_owned));
     }
-    // `Vec<u32>` backing: its 4-byte alignment is a language guarantee.
-    let mut words = vec![0u32; trie.len().div_ceil(size_of::<u32>())];
-    words.as_mut_bytes()[..trie.len()].copy_from_slice(trie);
-    lookup(&words.as_bytes()[..trie.len()])
+    check_trie_len(trie)?;
+    let area = PropertyInfoArea::new(trie);
+    area.check_header(trie.len(), format_args!("the trie bytes"))?;
+    Ok(area.property_type(name)?.map(str::to_owned))
 }
 
 /// `PropertyInfoArea::new` and `header` need room for the header.
@@ -1209,7 +1202,7 @@ mod tests {
             area.cstr(offset).unwrap().to_str().unwrap()
         }
 
-        let mut trie = TrieBuilder::new("u:object_r:default_prop:s0", "string");
+        let mut trie = TrieBuilder::new("u:object_r:default_prop:s0", "string").unwrap();
         trie.add_to_trie("a.", A, "string", false).unwrap();
         trie.add_to_trie("a.m.", A, "string", false).unwrap();
         trie.add_to_trie("a.z.", Z, "string", false).unwrap();

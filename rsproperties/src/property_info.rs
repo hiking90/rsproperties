@@ -40,6 +40,22 @@ const LONG_LEGACY_ERROR: &str = "Must use __system_property_read_callback() to r
 /// bionic `prop_info::kLongFlag`. Meaningful only on `ro.` names
 /// \[R-UNION\].
 pub(crate) const LONG_FLAG: u32 = 1 << 16;
+
+/// Bit 0 of a property serial: set by a writer's first store of an update
+/// and cleared by its last (bionic's seqlock: even = clean, odd = dirty).
+pub(crate) const DIRTY_FLAG: u32 = 1;
+
+#[inline(always)]
+pub(crate) fn serial_is_dirty(serial: u32) -> bool {
+    serial & DIRTY_FLAG != 0
+}
+
+/// The value length a serial records in its top 8 bits (bionic
+/// `SERIAL_VALUE_LEN`).
+#[inline(always)]
+pub(crate) fn serial_value_len(serial: u32) -> usize {
+    (serial >> 24) as usize
+}
 const LONG_LEGACY_ERROR_BUFFER_SIZE: usize = 56;
 
 // The legacy error message must fit the fixed buffer *with* its NUL
@@ -310,7 +326,7 @@ impl PropertyInfoWriter<'_> {
         // bionic seqlock convention: even serial = clean, odd = dirty. We
         // first publish `current | 1` (dirty), then `(dirty + 1)` carries
         // the LSB back to 0 (clean) while bumping the counter.
-        let dirty_serial = current | 1;
+        let dirty_serial = current | DIRTY_FLAG;
         let mut next = dirty_serial.wrapping_add(1);
         if next & LONG_FLAG != 0 {
             // Skip bit 16: carry into bit 17 instead of masking the carry
@@ -376,12 +392,13 @@ fn read_value_atomic<'a>(
     &buf[..len]
 }
 
-/// Byte-wise atomic write. Truncates to `PROP_VALUE_MAX - 1`, then writes a
+/// Byte-wise atomic write into a non-empty `slot` (an entry's value slot or
+/// the area's backup slot). Truncates to `slot.len() - 1`, then writes a
 /// NUL terminator. Caller is responsible for the surrounding seqlock fences
 /// (Release stores on `serial`).
 #[cfg(feature = "builder")]
-fn write_value_atomic(slot: &[AtomicU8; PROP_VALUE_MAX], bytes: &[u8]) {
-    let copy_len = bytes.len().min(PROP_VALUE_MAX - 1);
+pub(crate) fn write_value_atomic(slot: &[AtomicU8], bytes: &[u8]) {
+    let copy_len = bytes.len().min(slot.len() - 1);
     for (i, &b) in bytes[..copy_len].iter().enumerate() {
         slot[i].store(b, Ordering::Relaxed);
     }

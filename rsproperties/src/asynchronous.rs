@@ -310,12 +310,7 @@ async fn drive<S: WaitStep>(waiter: &Waiter, mut wait: S) -> Result<S::Output> {
                     registration.register_property(cx.waker(), wait.props(), index, next.old)
                 }
             };
-            match wait.name() {
-                Some(name) => {
-                    registered.with_context_location(|| format!("waiting for property {name:?}"))?
-                }
-                None => registered?,
-            }
+            crate::wait_step::waiting_for(registered, wait.name())?;
             match wait.step()? {
                 Step::Done(out) => return Poll::Ready(Ok(out)),
                 Step::Wait(w) if w == next || next.on == WaitOn::Global => return Poll::Pending,

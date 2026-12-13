@@ -231,7 +231,9 @@ use crate::property_info::PropertyInfo;
 #[cfg(feature = "builder")]
 use fresh::Fresh;
 pub(crate) use offset::EntryOffset;
-use offset::{AreaOffset, BackupSlot, NodeOffset, WriteOnceStr, BACKUP_SLOT, HEADER, ROOT};
+use offset::{
+    AreaOffset, BackupSlot, NodeOffset, WriteOnceStr, BACKUP_SLOT, BACKUP_SLOT_LEN, HEADER, ROOT,
+};
 
 const PA_SIZE: u64 = 128 * 1024;
 const PROP_AREA_MAGIC: u32 = 0x504f5250;
@@ -432,8 +434,7 @@ impl PropertyArea {
     /// before it maps the file, so no header field is written through a
     /// mapping \[SM3\].
     fn initial_bytes() -> [u8; mem::size_of::<PropertyArea>()] {
-        let bytes_used = mem::size_of::<PropertyTrieNode>() as u32
-            + crate::bionic_align(crate::wire::PROP_VALUE_MAX, mem::size_of::<u32>()) as u32;
+        let bytes_used = (mem::size_of::<PropertyTrieNode>() + BACKUP_SLOT_LEN) as u32;
         let mut bytes = [0u8; mem::size_of::<PropertyArea>()];
         for (offset, value) in [
             (mem::offset_of!(PropertyArea, bytes_used), bytes_used),
@@ -520,6 +521,10 @@ mod offset {
     /// `PropertyArea::initial_bytes`).
     pub(super) const BACKUP_SLOT: AreaOffset<BackupSlot> =
         AreaOffset::new(mem::size_of::<PropertyTrieNode>() as u32);
+    /// (1) The length the header reserves for `BACKUP_SLOT`: bionic's
+    /// `__BIONIC_ALIGN(PROP_VALUE_MAX, sizeof(uint32_t))`.
+    pub(super) const BACKUP_SLOT_LEN: usize =
+        crate::wire::PROP_VALUE_MAX.next_multiple_of(mem::size_of::<u32>());
 
     // Manual impls: derives would bound `K`. `Debug` prints the number
     // only, as `PropertyIndex`'s `Debug` did before this type existed.
@@ -714,9 +719,15 @@ mod fresh {
 #[derive(Debug)]
 pub(crate) struct PropertyAreaMap {
     mmap: MemoryMap,
-    data_offset: usize,
-    pa_data_size: usize,
 }
+
+/// Where the data region starts in the mapping: right after the header.
+const DATA_OFFSET: usize = mem::size_of::<PropertyArea>();
+
+/// The xattr that holds a file's SELinux context (bionic
+/// `XATTR_NAME_SELINUX`). The bare `"selinux"` without the namespace is
+/// refused by the kernel with `EOPNOTSUPP`.
+pub(crate) const XATTR_NAME_SELINUX: &str = "security.selinux";
 
 /// What a failed `fsetxattr` of an area's SELinux `context` does.
 ///
@@ -788,32 +799,9 @@ impl PropertyAreaMap {
     #[cfg(feature = "builder")]
     pub(crate) fn new_rw_in_place(filename: &Path, context: Option<&CStr>) -> Result<Self> {
         debug!("Creating new read-write property area map in place: {filename:?}");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .custom_flags(fs::OFlags::NOFOLLOW.bits() as _)
-            .mode(0o444)
-            .open(filename)
-            .context_with_location(format!("Failed to create property area {filename:?}"))?;
-        match Self::init_unpublished(
-            file,
-            filename,
-            filename,
-            context,
-            cfg!(target_os = "android"),
-        ) {
-            Ok(thiz) => {
-                info!("Successfully created read-write property area map: {filename:?}");
-                Ok(thiz)
-            }
-            Err(e) => {
-                if let Err(rm) = std::fs::remove_file(filename) {
-                    warn!("Failed to remove incomplete property area {filename:?}: {rm}");
-                }
-                Err(e)
-            }
-        }
+        let thiz = Self::create_initialized(filename, filename, context, "incomplete")?;
+        info!("Successfully created read-write property area map: {filename:?}");
+        Ok(thiz)
     }
 
     /// Creates and initializes the area under `.area.tmp-<pid>-<seq>` next
@@ -827,7 +815,20 @@ impl PropertyAreaMap {
         })?;
         let seq = AREA_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = dir.join(format!("{AREA_TMP_PREFIX}{}-{seq}", std::process::id()));
+        let thiz = Self::create_initialized(&tmp, filename, context, "unpublished")?;
+        Ok((thiz, tmp))
+    }
 
+    /// Creates `path` with `O_EXCL` and initializes it (`init_unpublished`,
+    /// with `filename` as the final path); removes it on a failure after
+    /// the create. `what` names the file in the warning a refused removal
+    /// logs.
+    fn create_initialized(
+        path: &Path,
+        filename: &Path,
+        context: Option<&CStr>,
+        what: &str,
+    ) -> Result<Self> {
         let file = OpenOptions::new()
             .read(true) // O_RDWR
             .write(true) // O_RDWR
@@ -838,18 +839,15 @@ impl PropertyAreaMap {
             // future change away from create_new.
             .custom_flags(fs::OFlags::NOFOLLOW.bits() as _)
             .mode(0o444) // permission: 0444
-            .open(&tmp)
-            .context_with_location(format!("Failed to create property area {tmp:?}"))?;
+            .open(path)
+            .context_with_location(format!("Failed to create property area {path:?}"))?;
 
-        match Self::init_unpublished(file, &tmp, filename, context, cfg!(target_os = "android")) {
-            Ok(thiz) => Ok((thiz, tmp)),
-            Err(e) => {
-                if let Err(rm) = std::fs::remove_file(&tmp) {
-                    warn!("Failed to remove unpublished property area {tmp:?}: {rm}");
+        Self::init_unpublished(file, path, filename, context, cfg!(target_os = "android"))
+            .inspect_err(|_| {
+                if let Err(rm) = std::fs::remove_file(path) {
+                    warn!("Failed to remove {what} property area {path:?}: {rm}");
                 }
-                Err(e)
-            }
-        }
+            })
     }
 
     /// `filename` is the final path, for the SELinux `warn`; the errors name
@@ -883,13 +881,8 @@ impl PropertyAreaMap {
         std::os::unix::fs::FileExt::write_all_at(&file, &PropertyArea::initial_bytes(), 0)
             .context_with_location(format!("Failed to write the header of {tmp:?}"))?;
 
-        let pa_size = PA_SIZE as usize;
-        let pa_data_size = pa_size - std::mem::size_of::<PropertyArea>();
-
         let thiz = Self {
-            mmap: MemoryMap::new(&file, pa_size, true)?,
-            data_offset: std::mem::size_of::<PropertyArea>(),
-            pa_data_size,
+            mmap: MemoryMap::new(&file, PA_SIZE as usize, true)?,
         };
 
         if let Some(context) = context {
@@ -901,7 +894,7 @@ impl PropertyAreaMap {
             // the relabel does not affect it.
             let labeled = fs::fsetxattr(
                 &file,
-                "security.selinux",
+                XATTR_NAME_SELINUX,
                 context.to_bytes_with_nul(),
                 fs::XattrFlags::empty(),
             );
@@ -948,21 +941,10 @@ impl PropertyAreaMap {
             mem::size_of::<PropertyArea>() as u64,
         )?;
 
-        // See `PropertyInfoAreaFile::load_path`: `as usize` would truncate
-        // on 32-bit targets and desync the mapped size from the validated
-        // file size.
-        let pa_size = usize::try_from(metadata.len()).map_err(|_| {
-            Error::FileValidation(format!(
-                "File too large to map on this platform: {} bytes in {filename:?}",
-                metadata.len()
-            ))
-        })?;
-        let pa_data_size = pa_size - std::mem::size_of::<PropertyArea>();
+        let pa_size = crate::file_validation::mapped_len(&metadata, filename)?;
 
         let thiz = Self {
             mmap: MemoryMap::new(&file, pa_size, false)?,
-            data_offset: std::mem::size_of::<PropertyArea>(),
-            pa_data_size,
         };
 
         let pa = thiz.property_area();
@@ -987,70 +969,61 @@ impl PropertyAreaMap {
             .expect("PropertyArea's offset is zero. So, it must be valid.")
     }
 
+    /// The size of the data region. Both constructors map at least the
+    /// header (`new_ro` checks the file size first), so it cannot underflow.
+    fn pa_data_size(&self) -> usize {
+        self.mmap.size - DATA_OFFSET
+    }
+
     /// Whether the underlying mapping was created read-write.
     pub(crate) fn is_writable(&self) -> bool {
         self.mmap.writable
     }
 
-    // Find the property information with the given name.
-    pub(crate) fn find(&self, name: &str) -> Result<(&PropertyInfo, EntryOffset)> {
-        let mut remaining_name = name;
+    /// The entry named `name`, or `Ok(None)` when the area has none, so a
+    /// miss allocates nothing (`SystemProperties::read_with` builds its
+    /// `NotFound` from it). `Err` only for a trie that cannot be read.
+    pub(crate) fn find(&self, name: &str) -> Result<Option<(&PropertyInfo, EntryOffset)>> {
         let mut current_offset = ROOT;
-        loop {
-            let sep = remaining_name.find('.');
-            let substr_size = match sep {
-                Some(pos) => pos,
-                None => remaining_name.len(),
-            };
-
-            if substr_size == 0 {
+        for subname in name.split('.') {
+            if subname.is_empty() {
                 // bionic parity: an empty segment never names a stored
                 // property (`add` rejects such names).
-                return Err(Error::NotFound(name.to_owned()));
+                return Ok(None);
             }
-
-            let subname = &remaining_name[0..substr_size];
-
             let Some(children_offset) = self
                 .mmap
-                .to_object(current_offset, self.data_offset)?
+                .to_object(current_offset, DATA_OFFSET)?
                 .children_offset()
             else {
-                return Err(Error::NotFound(name.to_owned()));
+                return Ok(None);
             };
-
-            // `find_prop_trie_node` only knows the segment; report the full
-            // name like the other `NotFound` paths of this function.
-            current_offset = match self.find_prop_trie_node(children_offset, subname)? {
-                Some(offset) => offset,
-                None => return Err(Error::NotFound(name.to_owned())),
+            let Some(offset) = self.find_prop_trie_node(children_offset, subname)? else {
+                return Ok(None);
             };
-
-            if sep.is_none() {
-                break;
-            }
-
-            remaining_name = &remaining_name[substr_size + 1..];
+            current_offset = offset;
         }
 
         match self
             .mmap
-            .to_object(current_offset, self.data_offset)?
+            .to_object(current_offset, DATA_OFFSET)?
             .prop_offset()
         {
-            Some(prop_offset) => Ok((
-                self.mmap.to_object(prop_offset, self.data_offset)?,
+            Some(prop_offset) => Ok(Some((
+                self.mmap.to_object(prop_offset, DATA_OFFSET)?,
                 prop_offset,
-            )),
-            None => Err(Error::NotFound(name.to_owned())),
+            ))),
+            None => Ok(None),
         }
     }
 
-    /// Offsets of every entry in this area, in bionic
-    /// `prop_area::foreach_property` order: for each node, its `left`
-    /// subtree, its `prop` entry, its `children` subtree, then its `right`
-    /// subtree. Links are loaded like `find` loads them \[R-OFF\](2), and
-    /// each entry offset is checked with `to_object` before it is returned.
+    /// Replaces the contents of `entries` with the offsets of every entry
+    /// in this area, in bionic `prop_area::foreach_property` order: for
+    /// each node, its `left` subtree, its `prop` entry, its `children`
+    /// subtree, then its `right` subtree. Links are loaded like `find`
+    /// loads them \[R-OFF\](2), and each entry offset is checked with
+    /// `to_object` before it is added. The caller passes one buffer for
+    /// every area of a walk, so a `foreach` does not allocate per area.
     ///
     /// An explicit stack instead of bionic's recursion: a corrupt file can
     /// link nodes into a cycle or a chain as deep as the area, and
@@ -1060,14 +1033,14 @@ impl PropertyAreaMap {
     /// `Error::FileValidation`, which also bounds the stack (each visit
     /// pushes at most four steps). bionic stops the area's walk silently
     /// on a bad offset instead.
-    pub(crate) fn entry_offsets(&self) -> Result<Vec<EntryOffset>> {
+    pub(crate) fn entry_offsets(&self, entries: &mut Vec<EntryOffset>) -> Result<()> {
         enum Step {
             Node(NodeOffset),
             Entry(EntryOffset),
         }
-        let max_nodes = self.pa_data_size / mem::size_of::<PropertyTrieNode>();
+        let max_nodes = self.pa_data_size() / mem::size_of::<PropertyTrieNode>();
         let mut visited = 0usize;
-        let mut entries = Vec::new();
+        entries.clear();
         let mut stack = vec![Step::Node(ROOT)];
         while let Some(step) = stack.pop() {
             match step {
@@ -1082,7 +1055,7 @@ impl PropertyAreaMap {
                             "Trie node cycle detected (corrupt property area)".into(),
                         ));
                     }
-                    let node = self.mmap.to_object(offset, self.data_offset)?;
+                    let node = self.mmap.to_object(offset, DATA_OFFSET)?;
                     // Pushed in reverse, so they pop in bionic's order.
                     if let Some(right) = node.right_offset() {
                         stack.push(Step::Node(right));
@@ -1099,7 +1072,7 @@ impl PropertyAreaMap {
                 }
             }
         }
-        Ok(entries)
+        Ok(())
     }
 
     // Add the property information with the given name and value.
@@ -1131,47 +1104,26 @@ impl PropertyAreaMap {
             return Err(Error::Parse(format!("Invalid property name: {name:?}")));
         }
 
-        let mut remaining_name = name;
         let mut current = ROOT;
-        loop {
-            let sep = remaining_name.find('.');
-            let substr_size = match sep {
-                Some(pos) => pos,
-                None => remaining_name.len(),
-            };
-
-            let subname = &remaining_name[0..substr_size];
-
-            let children_offset = self
-                .mmap
-                .to_object(current, self.data_offset)?
-                .children_offset();
+        for subname in name.split('.') {
+            let children_offset = self.mmap.to_object(current, DATA_OFFSET)?.children_offset();
             let root_offset = match children_offset {
                 Some(children_offset) => children_offset,
                 None => {
                     let node = self.new_prop_trie_node(subname)?;
-                    node.link(&self.mmap.to_object(current, self.data_offset)?.children)
+                    node.link(&self.mmap.to_object(current, DATA_OFFSET)?.children)
                 }
             };
 
             current = self.add_prop_trie_node(root_offset, subname)?;
-
-            if sep.is_none() {
-                break;
-            }
-
-            remaining_name = &remaining_name[substr_size + 1..];
         }
 
-        let prop_offset = self
-            .mmap
-            .to_object(current, self.data_offset)?
-            .prop_offset();
+        let prop_offset = self.mmap.to_object(current, DATA_OFFSET)?.prop_offset();
 
         if prop_offset.is_none() {
             let entry = self.new_prop_info(name, value)?;
             // [R-WRITE]: `allocate_obj` checked PROT_WRITE.
-            entry.link(&self.mmap.to_object(current, self.data_offset)?.prop);
+            entry.link(&self.mmap.to_object(current, DATA_OFFSET)?.prop);
         }
 
         Ok(())
@@ -1188,7 +1140,7 @@ impl PropertyAreaMap {
     pub(crate) fn read_dirty_backup(&self, dst: &mut [u8]) -> Result<()> {
         // Mirror the write side's bound: reads past the reserved slot
         // would return bytes of the first allocated object as "backup".
-        let reserved = crate::bionic_align(crate::wire::PROP_VALUE_MAX, mem::size_of::<u32>());
+        let reserved = BACKUP_SLOT_LEN;
         if dst.len() >= reserved {
             return Err(Error::InvalidArgument(format!(
                 "Backup read too long: {} (max: {})",
@@ -1196,9 +1148,7 @@ impl PropertyAreaMap {
                 reserved - 1
             )));
         }
-        let src = self
-            .mmap
-            .atomic_data(BACKUP_SLOT, self.data_offset, dst.len())?;
+        let src = self.mmap.atomic_data(BACKUP_SLOT, DATA_OFFSET, dst.len())?;
         for (d, s) in dst.iter_mut().zip(src) {
             *d = s.load(Ordering::Relaxed);
         }
@@ -1272,7 +1222,7 @@ impl PropertyAreaMap {
         // Bound against the *reserved* backup slot (see `PropertyArea::initial_bytes`),
         // not the whole data region — a longer value would silently overwrite
         // the first allocated object right after the slot.
-        let reserved = crate::bionic_align(crate::wire::PROP_VALUE_MAX, mem::size_of::<u32>());
+        let reserved = BACKUP_SLOT_LEN;
         if total_len > reserved {
             error!("Backup value overflows the reserved slot: {total_len} > {reserved}");
             return Err(Error::InvalidArgument(format!(
@@ -1295,13 +1245,9 @@ impl PropertyAreaMap {
         // may snapshot the slot while we rewrite it (their seqlock re-check
         // discards the torn copy, but the accesses themselves must be
         // atomic to be well-defined).
-        let dst = self
-            .mmap
-            .atomic_data(BACKUP_SLOT, self.data_offset, total_len)?;
-        for (slot, &b) in dst.iter().zip(value) {
-            slot.store(b, Ordering::Relaxed);
-        }
-        dst[value.len()].store(0, Ordering::Relaxed);
+        let dst = self.mmap.atomic_data(BACKUP_SLOT, DATA_OFFSET, total_len)?;
+        // `dst` is `value.len() + 1` long, so nothing is truncated.
+        crate::property_info::write_value_atomic(dst, value);
         Ok(())
     }
 
@@ -1309,39 +1255,26 @@ impl PropertyAreaMap {
     // It uses trie offset to avoid the life time issue of the current trie node.
     #[cfg(feature = "builder")]
     fn add_prop_trie_node(&mut self, trie_offset: NodeOffset, name: &str) -> Result<NodeOffset> {
-        let name_bytes = name.as_bytes();
-        let mut current_offset = trie_offset;
-        // Same cycle bound as `find_prop_trie_node`: the builder normally
-        // walks only its own freshly-built file, but a corrupt link chain
-        // must fail instead of hanging the writer.
-        let max_steps = self.pa_data_size / mem::size_of::<PropertyTrieNode>();
-        for _ in 0..=max_steps {
-            let current_node = self.mmap.to_object(current_offset, self.data_offset)?;
-            let node_name = self.trie_node_name(current_offset, current_node.namelen as usize)?;
-            let ordering = cmp_prop_name(name_bytes, node_name.to_bytes());
-            let child_offset = match ordering {
-                std::cmp::Ordering::Less => current_node.left_offset(),
-                std::cmp::Ordering::Greater => current_node.right_offset(),
-                std::cmp::Ordering::Equal => return Ok(current_offset),
-            };
-            if let Some(child_offset) = child_offset {
-                current_offset = child_offset;
-                continue;
-            }
-            // Empty slot — allocate the new node, then re-borrow to store the
-            // link (Release) before returning.
-            let node = self.new_prop_trie_node(name)?;
-            let current_node = self.mmap.to_object(current_offset, self.data_offset)?;
-            let link = match ordering {
-                std::cmp::Ordering::Less => &current_node.left,
-                std::cmp::Ordering::Greater => &current_node.right,
-                std::cmp::Ordering::Equal => unreachable!(),
-            };
-            return Ok(node.link(link));
+        // The builder normally walks only its own freshly-built file, but a
+        // corrupt link chain must fail instead of hanging the writer.
+        let (offset, ordering) = self.search_siblings(
+            trie_offset,
+            name,
+            "Trie node cycle detected while adding (corrupt property area)",
+        )?;
+        if ordering == std::cmp::Ordering::Equal {
+            return Ok(offset);
         }
-        Err(Error::FileValidation(
-            "Trie node cycle detected while adding (corrupt property area)".into(),
-        ))
+        // Empty slot under `offset` — allocate the new node, then re-borrow
+        // to store the link (Release) before returning.
+        let node = self.new_prop_trie_node(name)?;
+        let parent = self.mmap.to_object(offset, DATA_OFFSET)?;
+        let link = if ordering == std::cmp::Ordering::Less {
+            &parent.left
+        } else {
+            &parent.right
+        };
+        Ok(node.link(link))
     }
 
     /// Reads the NUL-terminated name that trails the trie node at
@@ -1362,10 +1295,7 @@ impl PropertyAreaMap {
         // node this writer just linked); its bytes were written once while
         // fresh [SM2](b). A corrupt in-bounds `namelen` that stretches into
         // a mutable slot is [SM5].
-        let bytes = unsafe {
-            self.mmap
-                .data(name_offset.get(), self.data_offset, len_with_nul)
-        }?;
+        let bytes = unsafe { self.mmap.data(name_offset.get(), DATA_OFFSET, len_with_nul) }?;
         CStr::from_bytes_until_nul(bytes).map_err(|e| {
             Error::FileValidation(format!(
                 "Trie node name at offset {name_offset} missing NUL terminator: {e}"
@@ -1380,28 +1310,47 @@ impl PropertyAreaMap {
         trie_offset: NodeOffset,
         name: &str,
     ) -> Result<Option<NodeOffset>> {
+        let (offset, ordering) = self.search_siblings(
+            trie_offset,
+            name,
+            "Trie node cycle detected (corrupt property area)",
+        )?;
+        Ok((ordering == std::cmp::Ordering::Equal).then_some(offset))
+    }
+
+    /// Walks the sibling BST at `trie_offset` toward the segment `name`.
+    /// Returns `(node, Equal)` for the node named `name`, otherwise the
+    /// last node visited and the side (`Less`: left, `Greater`: right)
+    /// where `name` would be linked under it.
+    ///
+    /// A corrupt file can link BST nodes into a cycle; a distinct-node walk
+    /// can visit at most as many nodes as fit in the data region, so
+    /// exceeding that proves a loop — it fails with `cycle_message` instead
+    /// of spinning.
+    fn search_siblings(
+        &self,
+        trie_offset: NodeOffset,
+        name: &str,
+        cycle_message: &str,
+    ) -> Result<(NodeOffset, std::cmp::Ordering)> {
         let name_bytes = name.as_bytes();
         let mut current_offset = trie_offset;
-        // A corrupt file can link BST nodes into a cycle; a distinct-node
-        // walk can visit at most as many nodes as fit in the data region,
-        // so exceeding that proves a loop — fail instead of spinning.
-        let max_steps = self.pa_data_size / mem::size_of::<PropertyTrieNode>();
+        let max_steps = self.pa_data_size() / mem::size_of::<PropertyTrieNode>();
         for _ in 0..=max_steps {
-            let current = self.mmap.to_object(current_offset, self.data_offset)?;
+            let current = self.mmap.to_object(current_offset, DATA_OFFSET)?;
             let node_name = self.trie_node_name(current_offset, current.namelen as usize)?;
-            let next_offset = match cmp_prop_name(name_bytes, node_name.to_bytes()) {
+            let ordering = cmp_prop_name(name_bytes, node_name.to_bytes());
+            let next_offset = match ordering {
                 std::cmp::Ordering::Less => current.left_offset(),
                 std::cmp::Ordering::Greater => current.right_offset(),
-                std::cmp::Ordering::Equal => return Ok(Some(current_offset)),
+                std::cmp::Ordering::Equal => None,
             };
             match next_offset {
                 Some(next_offset) => current_offset = next_offset,
-                None => return Ok(None),
+                None => return Ok((current_offset, ordering)),
             }
         }
-        Err(Error::FileValidation(
-            "Trie node cycle detected (corrupt property area)".into(),
-        ))
+        Err(Error::FileValidation(cycle_message.into()))
     }
 
     #[cfg(feature = "builder")]
@@ -1433,14 +1382,18 @@ impl PropertyAreaMap {
         // `AreaFull`, not `FileSize`: exhausting the fixed 128 KiB area is a
         // reachable operational condition (bionic returns false), not a
         // corrupt-file diagnosis — callers must be able to tell them apart.
-        if u64::from(new_offset) > self.pa_data_size as u64 {
+        if u64::from(new_offset) > self.pa_data_size() as u64 {
             error!(
                 "Property area full: new_offset={} > pa_data_size={}",
-                new_offset, self.pa_data_size
+                new_offset,
+                self.pa_data_size()
             );
             return Err(Error::AreaFull(format!(
                 "property area full: {} + {} = {} > {}",
-                offset, aligned_u32, new_offset, self.pa_data_size
+                offset,
+                aligned_u32,
+                new_offset,
+                self.pa_data_size()
             )));
         }
 
@@ -1465,7 +1418,7 @@ impl PropertyAreaMap {
         // SAFETY: [SM3] — `fresh` is an unlinked allocation of this mapping
         // (`range_in` checked the mapping) and `T` fits in it; bounds,
         // alignment and PROT_WRITE are checked by `to_object_mut`.
-        unsafe { self.mmap.to_object_mut::<T>(offset, self.data_offset) }
+        unsafe { self.mmap.to_object_mut::<T>(offset, DATA_OFFSET) }
     }
 
     /// `len` bytes at `at` inside an unlinked allocation of this mapping
@@ -1489,23 +1442,18 @@ impl PropertyAreaMap {
         // SAFETY: [SM3] — the range lies inside `fresh` (checked above), an
         // unlinked allocation of this mapping; bounds and PROT_WRITE are
         // checked by `data_mut`.
-        unsafe { self.mmap.data_mut(start, self.data_offset, len) }
+        unsafe { self.mmap.data_mut(start, DATA_OFFSET, len) }
     }
 
-    /// Writes the NUL-terminated `name` into the `len + 1` bytes trailing
-    /// the `header_size`-byte object of the fresh allocation `obj`. Goes
-    /// through the mmap base pointer so the write carries whole-mapping
-    /// provenance instead of escaping an object reference.
+    /// Writes `s` and a NUL into the `s.len() + 1` bytes at byte `at` of
+    /// the fresh allocation `obj` (a name trailing its object, or a long
+    /// value). Goes through the mmap base pointer so the write carries
+    /// whole-mapping provenance instead of escaping an object reference.
     #[cfg(feature = "builder")]
-    fn write_trailing_name<K>(
-        &mut self,
-        obj: &Fresh<K>,
-        header_size: usize,
-        name: &str,
-    ) -> Result<()> {
-        let dst = self.fresh_bytes_mut(obj, header_size, name.len() + 1)?;
-        dst[..name.len()].copy_from_slice(name.as_bytes());
-        dst[name.len()] = 0;
+    fn write_cstr<K>(&mut self, obj: &Fresh<K>, at: usize, s: &str) -> Result<()> {
+        let dst = self.fresh_bytes_mut(obj, at, s.len() + 1)?;
+        dst[..s.len()].copy_from_slice(s.as_bytes());
+        dst[s.len()] = 0;
         Ok(())
     }
 
@@ -1518,7 +1466,7 @@ impl PropertyAreaMap {
             mem::size_of::<PropertyTrieNode>() + name.len() + 1,
         )?;
         self.fresh_object_mut(&node)?.init_header(name.len() as u32);
-        self.write_trailing_name(&node, mem::size_of::<PropertyTrieNode>(), name)?;
+        self.write_cstr(&node, mem::size_of::<PropertyTrieNode>(), name)?;
         Ok(node)
     }
 
@@ -1536,10 +1484,7 @@ impl PropertyAreaMap {
         // bytes while the serial recorded a length of 92.
         if value.len() >= crate::wire::PROP_VALUE_MAX {
             let long = self.allocate_obj::<WriteOnceStr>(value.len() + 1)?;
-
-            let target = self.fresh_bytes_mut(&long, 0, value.len() + 1)?;
-            target[0..value.len()].copy_from_slice(value.as_bytes());
-            target[value.len()] = 0; // Add null terminator
+            self.write_cstr(&long, 0, value)?;
 
             // `allocate_obj` offsets grow monotonically, so this cannot
             // fail — but the invariant lives in another function, so keep
@@ -1553,13 +1498,13 @@ impl PropertyAreaMap {
         } else {
             self.fresh_object_mut(&entry)?.init_with_value(value);
         };
-        self.write_trailing_name(&entry, mem::size_of::<PropertyInfo>(), name)?;
+        self.write_cstr(&entry, mem::size_of::<PropertyInfo>(), name)?;
 
         Ok(entry)
     }
 
     pub(crate) fn property_info(&self, offset: EntryOffset) -> Result<&PropertyInfo> {
-        self.mmap.to_object(offset, self.data_offset)
+        self.mmap.to_object(offset, DATA_OFFSET)
     }
 
     /// Reads the NUL-terminated name trailing the `PropertyInfo` at
@@ -1570,7 +1515,7 @@ impl PropertyAreaMap {
         // Validate the header first so a bogus offset fails with a typed
         // error instead of an arbitrary scan.
         let _ = self.property_info(offset)?;
-        self.mmap.cstr_at(offset.name()?, self.data_offset)
+        self.mmap.cstr_at(offset.name()?, DATA_OFFSET)
     }
 
     /// Reads the value of the entry at `pi_offset`, named `name`, as raw
@@ -1643,10 +1588,7 @@ impl PropertyAreaMap {
         }
         // [R-OFF](3): the only `long_value` call, after the name check.
         let value_offset = pi_offset.long_value(rel)?;
-        Ok(self
-            .mmap
-            .cstr_at(value_offset, self.data_offset)?
-            .to_bytes())
+        Ok(self.mmap.cstr_at(value_offset, DATA_OFFSET)?.to_bytes())
     }
 }
 
@@ -1951,7 +1893,7 @@ impl MemoryMap {
         // The slot's length (`PropertyArea::initial_bytes` reserves it): a longer
         // view would reach the first allocated object, whose write-once
         // bytes are read non-atomically.
-        let slot_len = crate::bionic_align(crate::wire::PROP_VALUE_MAX, mem::size_of::<u32>());
+        let slot_len = BACKUP_SLOT_LEN;
         if size > slot_len {
             return Err(Error::InvalidArgument(format!(
                 "Backup slot access too long: {size} (max: {slot_len})"
@@ -2028,14 +1970,14 @@ mod tests {
         let (second, temp) = PropertyAreaMap::create_unpublished(&path, None).unwrap();
         assert!(temp.exists(), "temp area must exist before publish");
         let reader = PropertyAreaMap::new_ro(&path).expect("final name keeps the old area");
-        assert!(reader.find("a.b").is_ok());
+        assert!(matches!(reader.find("a.b"), Ok(Some(_))));
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), first_ino);
 
         PropertyAreaMap::publish(&temp, &path).unwrap();
         assert!(!temp.exists(), "temp name must be gone after publish");
         let reader = PropertyAreaMap::new_ro(&path).expect("published area opens");
         assert_ne!(std::fs::metadata(&path).unwrap().ino(), first_ino);
-        assert!(matches!(reader.find("a.b"), Err(Error::NotFound(_))));
+        assert!(matches!(reader.find("a.b"), Ok(None)));
         drop(second);
     }
 
@@ -2046,8 +1988,8 @@ mod tests {
         area.add("a.b", "1").unwrap();
         for name in ["", "a.", ".a", "a..b"] {
             assert!(
-                matches!(area.find(name), Err(Error::NotFound(ref n)) if n == name),
-                "find({name:?}) must be NotFound"
+                matches!(area.find(name), Ok(None)),
+                "find({name:?}) must find nothing"
             );
         }
     }
@@ -2072,14 +2014,13 @@ mod tests {
     fn atomic_data_stays_in_backup_slot() {
         let tmp = TempDir::new("slot");
         let area = PropertyAreaMap::new_rw(&tmp.0.join("ctx"), None).unwrap();
-        let slot = crate::bionic_align(crate::wire::PROP_VALUE_MAX, mem::size_of::<u32>());
+        let slot = BACKUP_SLOT_LEN;
         assert!(area
             .mmap
-            .atomic_data(BACKUP_SLOT, area.data_offset, slot)
+            .atomic_data(BACKUP_SLOT, DATA_OFFSET, slot)
             .is_ok());
         assert!(matches!(
-            area.mmap
-                .atomic_data(BACKUP_SLOT, area.data_offset, slot + 1),
+            area.mmap.atomic_data(BACKUP_SLOT, DATA_OFFSET, slot + 1),
             Err(Error::InvalidArgument(_))
         ));
     }
@@ -2133,7 +2074,7 @@ mod tests {
             area.add("test.long", &long),
             Err(Error::InvalidArgument(_))
         ));
-        assert!(matches!(area.find("test.long"), Err(Error::NotFound(_))));
+        assert!(matches!(area.find("test.long"), Ok(None)));
         area.add("ro.long", &long).unwrap();
     }
 
@@ -2146,7 +2087,7 @@ mod tests {
         let mut area = PropertyAreaMap::new_rw(&tmp.0.join("ctx"), None).unwrap();
         let long = "v".repeat(crate::wire::PROP_VALUE_MAX);
         area.add("ro.long", &long).unwrap();
-        let (_, off) = area.find("ro.long").unwrap();
+        let (_, off) = area.find("ro.long").unwrap().unwrap();
         let serial_of = |area: &PropertyAreaMap| {
             area.property_info(off)
                 .unwrap()
@@ -2167,7 +2108,7 @@ mod tests {
         );
 
         area.add("test.short", "1").unwrap();
-        let (_, off) = area.find("test.short").unwrap();
+        let (_, off) = area.find("test.short").unwrap().unwrap();
         area.backup_and_apply_write(off, b"1", "2").unwrap();
     }
 
@@ -2180,7 +2121,7 @@ mod tests {
         let tmp = TempDir::new("long_non_ro");
         let mut area = PropertyAreaMap::new_rw(&tmp.0.join("ctx"), None).unwrap();
         area.add("debug.x", &"v".repeat(64)).unwrap();
-        let (pi, off) = area.find("debug.x").unwrap();
+        let (pi, off) = area.find("debug.x").unwrap().unwrap();
         pi.serial
             .fetch_or(crate::property_info::LONG_FLAG, Ordering::Relaxed);
         match area.long_property_value(off) {

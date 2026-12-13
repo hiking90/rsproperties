@@ -372,15 +372,7 @@ pub fn build_trie(
         default_type
     );
 
-    // The defaults bypass `add_to_trie` (they are interned directly by
-    // `TrieBuilder::new`), so they need the same interior-NUL gate the
-    // per-entry path applies — without it a NUL default reaches the string
-    // table and later fails as a misleading "serializer invariant
-    // violation" instead of an input error.
-    crate::wire::validate_no_interior_nul("default context", default_context)?;
-    crate::wire::validate_no_interior_nul("default type", default_type)?;
-
-    let mut trie = TrieBuilder::new(default_context, default_type);
+    let mut trie = TrieBuilder::new(default_context, default_type)?;
 
     for entry in property_info {
         trie.add_to_trie(
