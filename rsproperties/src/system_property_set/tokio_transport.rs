@@ -21,7 +21,7 @@
 
 use std::future::Future;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use tokio::io::Interest;
@@ -29,9 +29,8 @@ use tokio::net::UnixStream;
 use tokio::time::timeout;
 
 use super::{
-    connect_timed_out, early_eof, finish, get_property_service_for_system_socket,
-    get_property_service_socket, map_timeout_err, prepare, send_timed_out, write_zero, Reply,
-    Route, SetRequest, SERVICE_IO_TIMEOUT, V1_CLOSE_WAIT,
+    connect_timed_out, early_eof, finish, map_timeout_err, prepare, send_nosignal,
+    send_timed_out, write_zero, Reply, SetRequest, Sockets, SERVICE_IO_TIMEOUT, V1_CLOSE_WAIT,
 };
 use crate::errors::*;
 
@@ -55,27 +54,6 @@ pub(crate) fn set(name: &str, value: &str) -> impl Future<Output = Result<()>> +
     }
 }
 
-/// The socket paths a request tries, in order.
-struct Sockets {
-    first: PathBuf,
-    fallback: Option<PathBuf>,
-}
-
-impl Sockets {
-    fn of(route: Route) -> Self {
-        match route {
-            Route::Default => Self {
-                first: get_property_service_socket(),
-                fallback: None,
-            },
-            Route::ForSystemFirst => Self {
-                first: get_property_service_for_system_socket(),
-                fallback: Some(get_property_service_socket()),
-            },
-        }
-    }
-}
-
 /// Connect, send, then the V2 status (`Some`) or the V1 close wait.
 async fn exchange(request: &SetRequest, sockets: &Sockets) -> Result<Option<i32>> {
     let stream = connect_first(sockets).await?;
@@ -93,10 +71,7 @@ async fn connect_first(sockets: &Sockets) -> Result<UnixStream> {
     match (connect(&sockets.first).await, &sockets.fallback) {
         (Ok(stream), _) => Ok(stream),
         (Err(first_err), Some(fallback)) => {
-            log::warn!(
-                "Connect to {:?} failed ({first_err}); falling back to {fallback:?}",
-                sockets.first
-            );
+            sockets.log_fallback(&first_err, fallback);
             Ok(connect(fallback).await?)
         }
         (Err(e), None) => Err(Error::Io(e)),
@@ -140,17 +115,6 @@ async fn send(stream: &UnixStream, frame: &[u8]) -> Result<()> {
         Ok(sent) => sent,
         Err(_) => Err(send_timed_out(written, total)),
     }
-}
-
-/// `send(MSG_NOSIGNAL)`. Elsewhere than Linux and Android a plain send:
-/// macOS is a build target only, and its sockets need `SO_NOSIGPIPE`
-/// instead, which tokio does not set (unlike the sync path's socket).
-fn send_nosignal(stream: &UnixStream, buf: &[u8]) -> std::io::Result<usize> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let flags = rustix::net::SendFlags::NOSIGNAL;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let flags = rustix::net::SendFlags::empty();
-    rustix::net::send(stream, buf, flags).map_err(std::io::Error::from)
 }
 
 async fn recv_status(stream: &UnixStream) -> Result<i32> {
@@ -204,7 +168,9 @@ mod tests {
 
     use zerocopy::IntoBytes;
 
-    use super::super::{PropertyMessage, PROP_MSG_SETPROP, PROP_SUCCESS};
+    use std::path::PathBuf;
+
+    use super::super::{PropertyMessage, Route, PROP_MSG_SETPROP, PROP_SUCCESS};
     use super::*;
 
     /// A socket path in a fresh directory, removed on drop.

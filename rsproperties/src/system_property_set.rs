@@ -314,30 +314,37 @@ fn connect_with_timeout(path: &Path, timeout: Duration) -> std::io::Result<UnixS
     Ok(UnixStream::from(fd))
 }
 
+/// `send(MSG_NOSIGNAL)`, so a closed peer is `EPIPE` and never SIGPIPE.
+/// Elsewhere than Linux and Android a plain send: macOS is a build target
+/// only; the sync path's socket has `SO_NOSIGPIPE` there, the tokio one
+/// does not.
+fn send_nosignal(fd: impl std::os::fd::AsFd, buf: &[u8]) -> std::io::Result<usize> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = rustix::net::SendFlags::NOSIGNAL;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let flags = rustix::net::SendFlags::empty();
+    rustix::net::send(fd, buf, flags).map_err(std::io::Error::from)
+}
+
 struct ServiceConnection {
     stream: UnixStream,
 }
 
 impl ServiceConnection {
     fn connect(route: Route) -> Result<Self> {
-        let property_service_socket = get_property_service_socket();
-
         // Try the system-property socket for `sys.powerctl`, falling back to
         // the regular service socket if connection fails. Connect itself is
         // the only check that does not race the open (`fs::metadata` would).
-        let stream = match route {
-            Route::ForSystemFirst => {
-                let system_socket = get_property_service_for_system_socket();
-                connect_with_timeout(&system_socket, SERVICE_IO_TIMEOUT)
-                    .or_else(|first_err| {
-                        log::warn!(
-                            "Connect to {system_socket:?} failed ({first_err}); falling back to {property_service_socket:?}"
-                        );
-                        connect_with_timeout(&property_service_socket, SERVICE_IO_TIMEOUT)
-                    })?
-            }
-            Route::Default => connect_with_timeout(&property_service_socket, SERVICE_IO_TIMEOUT)?,
-        };
+        let sockets = Sockets::of(route);
+        let stream = connect_with_timeout(&sockets.first, SERVICE_IO_TIMEOUT).or_else(
+            |first_err| match &sockets.fallback {
+                Some(fallback) => {
+                    sockets.log_fallback(&first_err, fallback);
+                    connect_with_timeout(fallback, SERVICE_IO_TIMEOUT)
+                }
+                None => Err(first_err),
+            },
+        )?;
 
         // Failure to arm the timeouts would silently drop the no-hang
         // guarantee, so it is an error rather than a `let _ =`.
@@ -446,16 +453,7 @@ impl ServiceConnection {
             let _ = self.stream.set_write_timeout(Some(remaining));
             // SO_SNDTIMEO expiry is EAGAIN -> `WouldBlock` (handled by
             // `map_timeout_err`); EINTR -> `Interrupted` (retried below).
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            let r = rustix::net::send(
-                &self.stream,
-                &frame[written..],
-                rustix::net::SendFlags::NOSIGNAL,
-            )
-            .map_err(std::io::Error::from);
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            let r = self.stream.write(&frame[written..]);
-            match r {
+            match send_nosignal(&self.stream, &frame[written..]) {
                 Ok(0) => return Err(write_zero()),
                 Ok(n) => written += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -489,29 +487,34 @@ struct PropertyMessage {
 impl PropertyMessage {
     /// Builds a fixed-size wire message. Rejects oversized name/value so the
     /// SET request cannot silently target a different key than the caller asked
-    /// for. Length checks at the call site are preserved as a defense in depth,
-    /// but this constructor is the type-level enforcement point.
+    /// for; this constructor is the only place the V1 limits are checked.
     fn new(cmd: u32, name: &str, value: &str) -> Result<Self> {
         let name_bytes = name.as_bytes();
         let value_bytes = value.as_bytes();
 
         // `>=`, not `>`: the V1 wire format requires NUL-terminated fields
         // (bionic rejects `strlen >= MAX`, and the server force-NULs the
-        // last byte, silently truncating an exactly-full field). For this
-        // constructor to be the enforcement point it must be at least as
-        // strict as the wire contract.
+        // last byte, silently truncating an exactly-full field).
         if name_bytes.len() >= PROP_NAME_MAX {
-            return Err(Error::InvalidArgument(format!(
-                "Property name length {} exceeds PROP_NAME_MAX - 1 = {}",
+            log::error!(
+                "Property name too long for V1 protocol: {} >= {}",
                 name_bytes.len(),
-                PROP_NAME_MAX - 1
+                PROP_NAME_MAX
+            );
+            return Err(Error::InvalidArgument(format!(
+                "Property name is too long: {}",
+                name_bytes.len()
             )));
         }
         if value_bytes.len() >= PROP_VALUE_MAX {
-            return Err(Error::InvalidArgument(format!(
-                "Property value length {} exceeds PROP_VALUE_MAX - 1 = {}",
+            log::error!(
+                "Property value too long for V1 protocol: {} >= {}",
                 value_bytes.len(),
-                PROP_VALUE_MAX - 1
+                PROP_VALUE_MAX
+            );
+            return Err(Error::InvalidArgument(format!(
+                "Property value is too long: {}",
+                value_bytes.len()
             )));
         }
 
@@ -704,6 +707,36 @@ enum Route {
     ForSystemFirst,
 }
 
+/// The socket paths a request tries, in order: `first`, then `fallback`
+/// when connecting to `first` fails. Shared by the sync connect and the
+/// tokio transport.
+struct Sockets {
+    first: PathBuf,
+    fallback: Option<PathBuf>,
+}
+
+impl Sockets {
+    fn of(route: Route) -> Self {
+        match route {
+            Route::Default => Self {
+                first: get_property_service_socket(),
+                fallback: None,
+            },
+            Route::ForSystemFirst => Self {
+                first: get_property_service_for_system_socket(),
+                fallback: Some(get_property_service_socket()),
+            },
+        }
+    }
+
+    fn log_fallback(&self, first_err: &dyn std::fmt::Display, fallback: &Path) {
+        log::warn!(
+            "Connect to {:?} failed ({first_err}); falling back to {fallback:?}",
+            self.first
+        );
+    }
+}
+
 /// What the service answers a request with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reply {
@@ -747,30 +780,6 @@ fn prepare(name: &str, value: &str) -> Result<SetRequest> {
     };
     match protocol_version() {
         ProtocolVersion::V1 => {
-            if name.len() >= PROP_NAME_MAX {
-                log::error!(
-                    "Property name too long for V1 protocol: {} >= {}",
-                    name.len(),
-                    PROP_NAME_MAX
-                );
-                return Err(Error::InvalidArgument(format!(
-                    "Property name is too long: {}",
-                    name.len()
-                )));
-            }
-
-            if value.len() >= PROP_VALUE_MAX {
-                log::error!(
-                    "Property value too long for V1 protocol: {} >= {}",
-                    value.len(),
-                    PROP_VALUE_MAX
-                );
-                return Err(Error::InvalidArgument(format!(
-                    "Property value is too long: {}",
-                    value.len()
-                )));
-            }
-
             let prop_msg = PropertyMessage::new(PROP_MSG_SETPROP, name, value)?;
             Ok(SetRequest {
                 frame: prop_msg.as_bytes().to_vec(),
