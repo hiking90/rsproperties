@@ -171,26 +171,20 @@ pub(crate) fn futex_wait(
                 _value as _,
                 remaining_ts.as_ref(),
             ) {
-                Ok(_) => {
-                    let new_serial = load_acquire(_serial);
-                    if _value != new_serial {
-                        return Ok(Some(new_serial));
-                    }
-                    // Spurious wake — loop with the recomputed remaining timeout.
-                }
                 // EAGAIN: the serial no longer equals `_value` at syscall
                 // time — i.e. the property changed between the caller's load
                 // and the wait. This is the *common* race, not a failure;
                 // bionic's wait loop falls through to the serial re-check
                 // and reports success. Treating it as an error here would
                 // silently swallow a real property change.
-                Err(Errno::AGAIN) => {
+                Ok(_) | Err(Errno::AGAIN) => {
                     let new_serial = load_acquire(_serial);
                     if _value != new_serial {
                         return Ok(Some(new_serial));
                     }
-                    // Serial changed and wrapped back to `_value` between the
-                    // syscall and the reload — vanishingly unlikely; retry.
+                    // A spurious wake, or (after EAGAIN) a serial that
+                    // changed and wrapped back to `_value` before the
+                    // reload — loop with the recomputed remaining timeout.
                 }
                 // Interrupted by a signal — retry with the recomputed
                 // remaining timeout so the total wait stays bounded.
@@ -817,16 +811,13 @@ impl SystemProperties {
     where
         F: FnMut(PropertyIndex) -> Result<()>,
     {
-        // One buffer for every area: `entry_offsets_at` refills it.
-        let mut offsets = Vec::new();
+        // One set of buffers for every area: `entry_offsets_at` refills it.
+        let mut walk = crate::property_area::EntryWalk::default();
         for context_index in 0..self.contexts.context_count() {
-            if !self
-                .contexts
-                .entry_offsets_at(context_index, &mut offsets)?
-            {
+            if !self.contexts.entry_offsets_at(context_index, &mut walk)? {
                 continue;
             }
-            for &property_index in &offsets {
+            for &property_index in &walk.entries {
                 f(PropertyIndex {
                     context_index,
                     property_index,
@@ -986,60 +977,10 @@ impl SystemProperties {
             })?;
         let mut pa = res.property_area_mut();
 
-        // Inspect through `&pi` first: validate ro., snapshot backup into a
-        // stack buffer. `pi` borrow is dropped at the end of this block so
-        // we can take `&mut pa` for `backup_and_apply_write` immediately
-        // after. The buffer outlives the inner borrow scope, so the bytes
-        // it captured remain valid after `pi`/`cow` go out of scope.
-        let mut backup_buf = [0u8; crate::wire::PROP_VALUE_MAX];
-        let backup_len = {
-            let name = pa
-                .property_info_name(index.property_index)
-                .inspect_err(|e| {
-                    log::error!(
-                        "Failed to read property name for index {}: {e}",
-                        index.property_index
-                    )
-                })?
-                .to_bytes();
-            if name.starts_with(b"ro.") {
-                let err = Error::ReadOnlyProperty(String::from_utf8_lossy(name).into_owned());
-                log::error!("{err}");
-                return Err(err);
-            }
-            // Value-length check — `update` writes the short slot only:
-            // only `ro.` entries are long and they were rejected above (and
-            // again by `backup_and_apply_write`, property_area.rs
-            // [R-UNION]), so use the short-value variant, which has no
-            // `ro.` exemption.
-            // Deliberately *after* the `ro.` check above: for a read-only
-            // property the dominant refusal reason is read-only-ness, and
-            // reporting "value too long" instead would misdirect the
-            // caller. Still before the backup snapshot, preserving "every
-            // failure path occurs before set_dirty".
-            crate::wire::validate_short_value_len(value).inspect_err(|e| log::error!("{e}"))?;
-            // No LONG pre-flight: only `ro.` entries are long
-            // (property_area.rs [R-UNION]) and they were rejected above, so
-            // this entry's value is the short slot even when bit 16 of its
-            // serial is set (bionic's update counter reaches that bit).
-            // `property_value_bytes` therefore takes the short path — a
-            // snapshot into `backup_buf`. Capturing only the length lets us
-            // drop the borrow without losing the bytes that already live in
-            // `backup_buf`. This NUL-scanned length equals the length
-            // recorded in the entry's serial word because values are
-            // validated NUL-free on every write path
-            // (`wire::validate_value_len` / `validate_short_value_len`) —
-            // dirty-path readers size their backup copy from that serial
-            // length.
-            pa.property_value_bytes(index.property_index, name, &mut backup_buf)?
-                .len()
-        };
-
-        // Backup-then-publish as a single fused operation: readers that
-        // observe the dirty serial read the backup slot, so the backup must
-        // land before the dirty bit — `backup_and_apply_write` makes that
-        // ordering structural (the entry writer is unreachable otherwise).
-        pa.backup_and_apply_write(index.property_index, &backup_buf[..backup_len], value)
+        // The `ro.` refusal, the value-length check, the backup and the
+        // seqlock write, in that order and all before the dirty bit is set
+        // (`PropertyAreaMap::backup_and_apply_write`).
+        pa.backup_and_apply_write(index.property_index, value)
             .inspect_err(|e| log::error!("Failed to update property value: {e}"))?;
 
         // The value is fully published at this point — from here on NOTHING
@@ -1102,10 +1043,8 @@ impl SystemProperties {
     /// [`Self::update`]) for create-or-update semantics.
     #[cfg(feature = "builder")]
     pub fn add(&mut self, name: &str, value: &str) -> Result<()> {
-        // Shared policy across client/server: only `ro.` names may exceed
-        // PROP_VALUE_MAX (stored as long properties).
-        crate::wire::validate_value_len(name, value).inspect_err(|e| log::error!("{e}"))?;
-
+        // The value length (only `ro.` names may exceed PROP_VALUE_MAX) is
+        // checked by `PropertyAreaMap::add`, with the name.
         let mut res = self
             .contexts
             .prop_area_mut_for_name(name)

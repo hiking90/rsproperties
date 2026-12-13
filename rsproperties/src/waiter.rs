@@ -120,7 +120,7 @@ struct Registry {
 /// by [`Registration::register_property`]: the fields are private to this
 /// module, so no word of another mapping reaches the registry.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Until {
+struct Until {
     word: SerialWord,
     old: u32,
 }
@@ -389,19 +389,21 @@ pub(crate) struct Registration<'w> {
 
 impl Registration<'_> {
     /// Registers `waker` to be woken at the next change of the global
-    /// serial — with `until`, at the next one after which its word differs
-    /// from its `old` — replacing what was registered before, and starts
-    /// the thread if it is not running. The caller checks its condition
-    /// again after this returns: a change before the registration has no
-    /// wake.
-    ///
-    /// Outside this module `until` is `None`: an [`Until`] is built only by
-    /// [`Self::register_property`].
+    /// serial, replacing what was registered before, and starts the thread
+    /// if it is not running. The caller checks its condition again after
+    /// this returns: a change before the registration has no wake.
     ///
     /// Fails when the thread cannot be started (tried again on the next
     /// call), after the thread ended on a futex error, and on macOS (no
     /// futex).
-    pub(crate) fn register(&mut self, waker: &Waker, until: Option<Until>) -> Result<()> {
+    pub(crate) fn register(&mut self, waker: &Waker) -> Result<()> {
+        self.register_until(waker, None)
+    }
+
+    /// [`Self::register`]; with `until`, `waker` is woken at the next
+    /// change of the global serial after which `until`'s word differs from
+    /// its `old`. An [`Until`] is built only by [`Self::register_property`].
+    fn register_until(&mut self, waker: &Waker, until: Option<Until>) -> Result<()> {
         #[cfg(target_os = "macos")]
         {
             let _ = (waker, until);
@@ -485,7 +487,7 @@ impl Registration<'_> {
                 word
             }
         };
-        self.register(waker, Some(Until { word, old }))
+        self.register_until(waker, Some(Until { word, old }))
     }
 }
 
@@ -567,7 +569,7 @@ mod tests {
         let waiter = Waiter::with_slice(Fixture::serial_area_of(&reader), Duration::from_secs(60));
         let (flag, waker) = Flag::waker();
         let mut registration = waiter.registration();
-        registration.register(&waker, None).unwrap();
+        registration.register(&waker).unwrap();
         assert_eq!(waiter.registered(), 1);
 
         fx.sp.add("debug.rsp.waiter", "1").unwrap();
@@ -590,7 +592,7 @@ mod tests {
         });
         let (flag, waker) = Flag::waker();
         let mut registration = waiter.registration();
-        registration.register(&waker, None).unwrap();
+        registration.register(&waker).unwrap();
 
         fx.sp.add("debug.rsp.r1", "1").unwrap();
         release.send(()).unwrap();
@@ -607,7 +609,7 @@ mod tests {
         let waiter = Waiter::with_slice(Fixture::serial_area_of(&reader), slice);
         let (flag, waker) = Flag::waker();
         let mut registration = waiter.registration();
-        registration.register(&waker, None).unwrap();
+        registration.register(&waker).unwrap();
 
         let start = Instant::now();
         fx.bump_global_serial();
@@ -632,7 +634,7 @@ mod tests {
         });
         let (flag, waker) = Flag::waker();
         let mut registration = waiter.registration();
-        registration.register(&waker, None).unwrap();
+        registration.register(&waker).unwrap();
 
         // A change before the thread is in `FUTEX_WAIT` is seen by the
         // kernel's comparison on entry (R1), so wait until it sleeps.
@@ -677,10 +679,10 @@ mod tests {
         let (_, second_waker) = Flag::waker();
         let mut first = waiter.registration();
         let mut second = waiter.registration();
-        first.register(&first_waker, None).unwrap();
-        first.register(&first_waker, None).unwrap();
-        first.register(&second_waker, None).unwrap();
-        second.register(&second_waker, None).unwrap();
+        first.register(&first_waker).unwrap();
+        first.register(&first_waker).unwrap();
+        first.register(&second_waker).unwrap();
+        second.register(&second_waker).unwrap();
         assert_eq!(waiter.registered(), 2);
         drop(first);
         assert_eq!(waiter.registered(), 1);
@@ -700,7 +702,7 @@ mod tests {
         let flags: Vec<_> = (0..100).map(|_| Flag::waker()).collect();
         let mut registrations: Vec<_> = flags.iter().map(|_| waiter.registration()).collect();
         for (registration, (_, waker)) in registrations.iter_mut().zip(&flags) {
-            registration.register(waker, None).unwrap();
+            registration.register(waker).unwrap();
         }
         fx.sp.add("debug.rsp.many", "1").unwrap();
         for (flag, _) in &flags {
@@ -730,13 +732,13 @@ mod tests {
         let (flag, waker) = Flag::waker();
         let mut first = waiter.registration();
         let mut second = waiter.registration();
-        first.register(&panics, None).unwrap();
-        second.register(&waker, None).unwrap();
+        first.register(&panics).unwrap();
+        second.register(&waker).unwrap();
 
         fx.sp.add("debug.rsp.panic", "1").unwrap();
         assert!(flag.woken_within(LONG));
 
-        second.register(&waker, None).unwrap();
+        second.register(&waker).unwrap();
         fx.sp.add("debug.rsp.panic.next", "1").unwrap();
         let start = Instant::now();
         while flag.wakes() < 2 {
@@ -775,13 +777,13 @@ mod tests {
         let (flag, waker) = Flag::waker();
         let mut first = waiter.registration();
         let mut second = waiter.registration();
-        first.register(&panics, None).unwrap();
-        second.register(&waker, None).unwrap();
+        first.register(&panics).unwrap();
+        second.register(&waker).unwrap();
 
         fx.sp.add("debug.rsp.payload", "1").unwrap();
         assert!(flag.woken_within(LONG));
 
-        second.register(&waker, None).unwrap();
+        second.register(&waker).unwrap();
         fx.sp.add("debug.rsp.payload.next", "1").unwrap();
         let start = Instant::now();
         while flag.wakes() < 2 {
@@ -802,7 +804,7 @@ mod tests {
         let waiter = Waiter::with_slice(Arc::clone(&serial), slice);
         let (_, waker) = Flag::waker();
         let mut registration = waiter.registration();
-        registration.register(&waker, None).unwrap();
+        registration.register(&waker).unwrap();
         // The waiter's share and the thread's.
         assert_eq!(Arc::strong_count(&serial), before + 2);
         drop(registration);
@@ -838,7 +840,7 @@ mod tests {
                     sp.set("debug.rsp.race", &round.to_string()).unwrap();
                 });
                 start.wait();
-                registration.register(&waker, None).unwrap();
+                registration.register(&waker).unwrap();
             });
             if waiter.started_from() != Some(reader.area_serial()) {
                 assert!(flag.woken_within(LONG), "round {round}");

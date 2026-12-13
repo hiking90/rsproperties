@@ -305,7 +305,7 @@ async fn drive<S: WaitStep>(waiter: &Waiter, mut wait: S) -> Result<S::Output> {
         };
         loop {
             let registered = match next.on {
-                WaitOn::Global => registration.register(cx.waker(), None),
+                WaitOn::Global => registration.register(cx.waker()),
                 WaitOn::Property(index) => {
                     registration.register_property(cx.waker(), wait.props(), index, next.old)
                 }

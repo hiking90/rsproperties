@@ -840,16 +840,16 @@ impl ContextsSerialized {
     }
 
     /// Puts the entry offsets of context `context_index`'s area into
-    /// `entries` (`PropertyAreaMap::entry_offsets`), collected under the
-    /// node's read lock, which is released before this returns. `Ok(false)`
-    /// (and `entries` not read) for a slot skipped as corrupt at init and
-    /// for an area that cannot be opened — bionic
+    /// `walk.entries` (`PropertyAreaMap::entry_offsets`), collected under
+    /// the node's read lock, which is released before this returns.
+    /// `Ok(false)` (and `walk` not read) for a slot skipped as corrupt at
+    /// init and for an area that cannot be opened — bionic
     /// `ContextsSerialized::ForEach` skips an area whose
     /// `CheckAccessAndOpen` fails (on Android, typically an SELinux denial).
     pub(crate) fn entry_offsets_at(
         &self,
         context_index: u32,
-        entries: &mut Vec<crate::property_area::EntryOffset>,
+        walk: &mut crate::property_area::EntryWalk,
     ) -> Result<bool> {
         let Some(Some(node)) = self.context_nodes.get(context_index as usize) else {
             return Ok(false);
@@ -864,7 +864,7 @@ impl ContextsSerialized {
                 return Ok(false);
             }
         };
-        guard.property_area().entry_offsets(entries)?;
+        guard.property_area().entry_offsets(walk)?;
         Ok(true)
     }
 

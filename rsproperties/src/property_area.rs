@@ -235,6 +235,21 @@ use offset::{
     AreaOffset, BackupSlot, NodeOffset, WriteOnceStr, BACKUP_SLOT, BACKUP_SLOT_LEN, HEADER, ROOT,
 };
 
+/// The buffers of [`PropertyAreaMap::entry_offsets`], reused across the
+/// areas of one walk.
+#[derive(Default)]
+pub(crate) struct EntryWalk {
+    /// The entries of the last area walked.
+    pub(crate) entries: Vec<EntryOffset>,
+    stack: Vec<Step>,
+}
+
+/// One pending step of [`PropertyAreaMap::entry_offsets`].
+enum Step {
+    Node(NodeOffset),
+    Entry(EntryOffset),
+}
+
 const PA_SIZE: u64 = 128 * 1024;
 const PROP_AREA_MAGIC: u32 = 0x504f5250;
 const PROP_AREA_VERSION: u32 = 0xfc6ed0ab;
@@ -1017,13 +1032,13 @@ impl PropertyAreaMap {
         }
     }
 
-    /// Replaces the contents of `entries` with the offsets of every entry
-    /// in this area, in bionic `prop_area::foreach_property` order: for
-    /// each node, its `left` subtree, its `prop` entry, its `children`
-    /// subtree, then its `right` subtree. Links are loaded like `find`
-    /// loads them \[R-OFF\](2), and each entry offset is checked with
-    /// `to_object` before it is added. The caller passes one buffer for
-    /// every area of a walk, so a `foreach` does not allocate per area.
+    /// Replaces `walk.entries` with the offsets of every entry in this
+    /// area, in bionic `prop_area::foreach_property` order: for each node,
+    /// its `left` subtree, its `prop` entry, its `children` subtree, then
+    /// its `right` subtree. Links are loaded like `find` loads them
+    /// \[R-OFF\](2), and each entry offset is checked with `to_object`
+    /// before it is added. The caller passes one [`EntryWalk`] for every
+    /// area of a walk, so a `foreach` does not allocate per area.
     ///
     /// An explicit stack instead of bionic's recursion: a corrupt file can
     /// link nodes into a cycle or a chain as deep as the area, and
@@ -1033,15 +1048,14 @@ impl PropertyAreaMap {
     /// `Error::FileValidation`, which also bounds the stack (each visit
     /// pushes at most four steps). bionic stops the area's walk silently
     /// on a bad offset instead.
-    pub(crate) fn entry_offsets(&self, entries: &mut Vec<EntryOffset>) -> Result<()> {
-        enum Step {
-            Node(NodeOffset),
-            Entry(EntryOffset),
-        }
+    pub(crate) fn entry_offsets(&self, walk: &mut EntryWalk) -> Result<()> {
         let max_nodes = self.pa_data_size() / mem::size_of::<PropertyTrieNode>();
         let mut visited = 0usize;
+        let EntryWalk { entries, stack } = walk;
         entries.clear();
-        let mut stack = vec![Step::Node(ROOT)];
+        // Not empty after a walk that failed part-way.
+        stack.clear();
+        stack.push(Step::Node(ROOT));
         while let Some(step) = stack.pop() {
             match step {
                 Step::Entry(offset) => {
@@ -1155,9 +1169,10 @@ impl PropertyAreaMap {
         Ok(())
     }
 
-    /// Backs up the entry's current value into the area's dirty backup
-    /// slot, then runs the entry-side seqlock write (`apply_write`) — the
-    /// only way to reach a `PropertyInfoWriter`.
+    /// Writes `value` into the entry at `pi_offset` (`SystemProperties::
+    /// update`): backs up the entry's current value into the area's dirty
+    /// backup slot, then runs the entry-side seqlock write (`apply_write`)
+    /// — the only way to reach a `PropertyInfoWriter`.
     ///
     /// The two steps are deliberately fused: readers that observe the dirty
     /// serial read the *backup slot*, not the entry, so publishing the
@@ -1167,17 +1182,16 @@ impl PropertyAreaMap {
     /// here is the only one, so no other code reaches the backup slot or an
     /// entry writer.
     ///
-    /// `backup` must hold the entry's current value bytes (snapshotted by
-    /// the caller before taking `&mut self`).
-    ///
-    /// An entry named `ro.…` is refused with `Error::ReadOnlyProperty`
-    /// before any store: only `ro.` entries can be long, and `apply_write`
-    /// writes the short slot \[R-UNION\].
+    /// Every refusal comes before any store, in this order: an entry named
+    /// `ro.…` is `Error::ReadOnlyProperty` (only `ro.` entries can be long,
+    /// and `apply_write` writes the short slot \[R-UNION\]); a value longer
+    /// than the short slot is `Error::InvalidArgument`. Read-only-ness
+    /// comes first because it is the reason a `ro.` set fails, whatever
+    /// the value's length.
     #[cfg(feature = "builder")]
     pub(crate) fn backup_and_apply_write(
         &mut self,
         pi_offset: EntryOffset,
-        backup: &[u8],
         value: &str,
     ) -> Result<()> {
         // [R-UNION]: decided by the entry's own name, not by the caller's
@@ -1186,8 +1200,19 @@ impl PropertyAreaMap {
         if name.to_bytes().starts_with(b"ro.") {
             return Err(Error::ReadOnlyProperty(name.to_string_lossy().into_owned()));
         }
+        crate::wire::validate_short_value_len(value)?;
+        // The entry is short (not `ro.`), so its value is the short slot,
+        // even when bit 16 of its serial is set (bionic's update counter
+        // reaches that bit). Its NUL-scanned length equals the length in
+        // the serial word, which dirty-path readers size their backup copy
+        // from, because every write path validates values NUL-free.
+        let mut backup = [0u8; crate::wire::PROP_VALUE_MAX];
+        let backup_len = self
+            .property_info(pi_offset)?
+            .short_value_bytes(&mut backup)
+            .len();
         let access = AreaWriteAccess::new(&self.mmap)?;
-        self.set_dirty_backup_area(&access, backup)?;
+        self.set_dirty_backup_area(&access, &backup[..backup_len])?;
         // The published serial is deliberately not returned — the sole
         // caller has no use for it, and an unused `u32` invites callers to
         // treat it as something it isn't (futex waits need the serial
@@ -1516,28 +1541,6 @@ impl PropertyAreaMap {
         // error instead of an arbitrary scan.
         let _ = self.property_info(offset)?;
         self.mmap.cstr_at(offset.name()?, DATA_OFFSET)
-    }
-
-    /// Reads the value of the entry at `pi_offset`, named `name`, as raw
-    /// bytes: the short variant is snapshotted into `buf` (byte-wise
-    /// atomic), the long variant (\[R-UNION\]: `ro.` names only) is borrowed
-    /// from the mmap (long entries are write-once) via
-    /// [`Self::long_property_value`]. Builder-gated: the only caller is the
-    /// update path's backup snapshot (readers use the seqlock loop's own
-    /// accessors instead).
-    #[cfg(feature = "builder")]
-    pub(crate) fn property_value_bytes<'a>(
-        &'a self,
-        pi_offset: EntryOffset,
-        name: &[u8],
-        buf: &'a mut [u8; crate::wire::PROP_VALUE_MAX],
-    ) -> Result<&'a [u8]> {
-        let pi = self.property_info(pi_offset)?;
-        if pi.is_long_for(name) {
-            self.long_property_value(pi_offset)
-        } else {
-            Ok(pi.short_value_bytes(buf))
-        }
     }
 
     /// Resolves the out-of-line bytes of a long entry. Long entries are
@@ -2097,7 +2100,7 @@ mod tests {
         let serial = serial_of(&area);
 
         assert!(matches!(
-            area.backup_and_apply_write(off, b"", "x"),
+            area.backup_and_apply_write(off, "x"),
             Err(Error::ReadOnlyProperty(name)) if name == "ro.long"
         ));
         assert_eq!(area.long_property_value(off).unwrap(), long.as_bytes());
@@ -2109,7 +2112,7 @@ mod tests {
 
         area.add("test.short", "1").unwrap();
         let (_, off) = area.find("test.short").unwrap().unwrap();
-        area.backup_and_apply_write(off, b"1", "2").unwrap();
+        area.backup_and_apply_write(off, "2").unwrap();
     }
 
     /// `long_property_value` decides by the entry's own name: a non-`ro.`

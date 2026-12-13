@@ -28,33 +28,6 @@ use crate::wire::{
     PROP_MSG_SETPROP, PROP_MSG_SETPROP2, PROP_NAME_MAX, PROP_SUCCESS, PROP_VALUE_MAX,
 };
 
-/// Global socket directory configuration
-static SOCKET_DIR: OnceLock<PathBuf> = OnceLock::new();
-
-/// Set the global socket directory for property services (internal use only).
-/// This function can only be called once. Subsequent calls will be ignored.
-///
-/// Callers must hold `crate::GLOBAL_DIRS_LOCK` (see `lib::init`) so the
-/// pre-check + set sequence stays atomic against the implicit latch in
-/// [`socket_dir`].
-///
-/// # Arguments
-/// * `dir` - The directory path where property service sockets are located
-///
-/// # Returns
-/// * `true` if the directory was successfully set (first call)
-/// * `false` if the directory was already set (subsequent calls)
-pub(crate) fn set_socket_dir(dir: PathBuf) -> bool {
-    SOCKET_DIR.set(dir).is_ok()
-}
-
-/// The socket directory once `set_socket_dir` has succeeded or
-/// `socket_dir()` latched env/default; `None` before. Never latches. Used
-/// by `lib::init` to compare a requested directory with the set one.
-pub(crate) fn socket_dir_if_set() -> Option<&'static Path> {
-    SOCKET_DIR.get().map(PathBuf::as_path)
-}
-
 /// The directory that holds the property service sockets.
 ///
 /// The first of:
@@ -67,25 +40,16 @@ pub(crate) fn socket_dir_if_set() -> Option<&'static Path> {
 /// [`crate::init`] with a different socket dir after it fails with
 /// `Error::AlreadyInitialized`.
 pub fn socket_dir() -> &'static Path {
-    // Lock-free once initialized; the first call takes `GLOBAL_DIRS_LOCK` so
-    // the env/default latch cannot slip between `init`'s pre-check and
-    // its `set_socket_dir` commit.
-    if let Some(dir) = SOCKET_DIR.get() {
-        return dir.as_path();
-    }
-    let _guard = crate::lock_global_dirs();
-    SOCKET_DIR
-        .get_or_init(|| {
-            // `var_os`, not `var`: Unix paths are arbitrary bytes, and a
-            // non-UTF-8 configured directory must be *used*, not silently
-            // swapped for the default — the same
-            // different-path-on-lossy-conversion hazard
-            // `get_property_service_socket` documents.
-            env::var_os("PROPERTY_SERVICE_SOCKET_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_DIR))
-        })
-        .as_path()
+    crate::SOCKET_DIR.get_or_latch(|| {
+        // `var_os`, not `var`: Unix paths are arbitrary bytes, and a
+        // non-UTF-8 configured directory must be *used*, not silently
+        // swapped for the default — the same
+        // different-path-on-lossy-conversion hazard
+        // `get_property_service_socket` documents.
+        env::var_os("PROPERTY_SERVICE_SOCKET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_DIR))
+    })
 }
 
 /// Get the full path to the property service socket.
@@ -240,19 +204,22 @@ fn connect_with_timeout(path: &Path, timeout: Duration) -> std::io::Result<UnixS
     // that guarantee, or the fd leaks into children on fork/exec.
     // `not(macos)` rather than an allowlist so other unix targets (which
     // all support SOCK_CLOEXEC) keep compiling.
+    // Non-blocking from creation for the connect below; cleared again
+    // before the stream is returned.
     #[cfg(not(target_os = "macos"))]
     let fd = rnet::socket_with(
         rnet::AddressFamily::UNIX,
         rnet::SocketType::STREAM,
-        rnet::SocketFlags::CLOEXEC,
+        rnet::SocketFlags::CLOEXEC | rnet::SocketFlags::NONBLOCK,
         None,
     )?;
-    // macOS has no SOCK_CLOEXEC; set the flag via fcntl immediately after
-    // creation (same small race std accepts on this platform).
+    // macOS has no SOCK_CLOEXEC or SOCK_NONBLOCK; set the flags right
+    // after creation (same small race std accepts on this platform).
     #[cfg(target_os = "macos")]
     let fd = {
         let fd = rnet::socket(rnet::AddressFamily::UNIX, rnet::SocketType::STREAM, None)?;
         rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+        rustix::io::ioctl_fionbio(&fd, true)?;
         // SO_NOSIGPIPE: std sets this on every socket it creates on Apple
         // platforms — same drop-a-std-guarantee hazard as CLOEXEC above.
         // Without it, writing to a peer-closed socket delivers SIGPIPE
@@ -262,7 +229,6 @@ fn connect_with_timeout(path: &Path, timeout: Duration) -> std::io::Result<UnixS
         rnet::sockopt::set_socket_nosigpipe(&fd, true)?;
         fd
     };
-    rustix::io::ioctl_fionbio(&fd, true)?;
 
     let deadline = Instant::now() + timeout;
     loop {
