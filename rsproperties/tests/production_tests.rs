@@ -104,21 +104,6 @@ fn test_get_nonexistent_returns_error() {
     println!("✓ get nonexistent properties test passed");
 }
 
-/// The directory `init_properties` leaves configured: on a host this
-/// binary's store, `temp_dir()/rsprops_it_production_tests_<pid>`
-/// (`tests/common/mod.rs`); on Android the default directory.
-#[cfg(any(feature = "builder", target_os = "android"))]
-fn expected_properties_dir() -> std::path::PathBuf {
-    if cfg!(target_os = "android") {
-        PROP_DIRNAME.into()
-    } else {
-        std::env::temp_dir().join(format!(
-            "rsprops_it_production_tests_{}",
-            std::process::id()
-        ))
-    }
-}
-
 #[cfg(any(feature = "builder", target_os = "android"))]
 #[test]
 fn test_dirname_function() {
@@ -130,7 +115,7 @@ fn test_dirname_function() {
     // Verify dirname returns the directory `init_properties` configured
     assert_eq!(
         dirname,
-        expected_properties_dir(),
+        common::store_dir(),
         "dirname should be the configured properties directory"
     );
 
@@ -204,7 +189,7 @@ fn test_thread_safety_basic() {
     let expected: Arc<String> = Arc::new(
         rsproperties::get("ro.build.version.sdk").expect("ro.build.version.sdk is stored"),
     );
-    let expected_dir: Arc<std::path::PathBuf> = Arc::new(expected_properties_dir());
+    let expected_dir: Arc<std::path::PathBuf> = Arc::new(common::store_dir());
     let counter = Arc::new(AtomicUsize::new(0));
     let mut handles = vec![];
 
@@ -339,7 +324,7 @@ fn test_comprehensive_integration() {
 
     // 2. Test dirname
     let dirname = rsproperties::properties_dir();
-    assert_eq!(dirname, expected_properties_dir());
+    assert_eq!(dirname, common::store_dir());
 
     // 3. Test get_or for multiple properties
     let props = ["int.test.1", "int.test.2", "int.test.3"];

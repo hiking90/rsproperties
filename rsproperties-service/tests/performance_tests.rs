@@ -14,14 +14,9 @@ use std::time::{Duration, Instant};
 mod common;
 use common::init_test;
 
-async fn setup_perf_test_env() {
-    let _ = env_logger::builder().is_test(true).try_init();
-    init_test().await;
-}
-
 #[tokio::test]
 async fn test_property_get_performance() -> Result<()> {
-    setup_perf_test_env().await;
+    init_test().await;
 
     // Set up some test properties
     let test_props = vec![
@@ -61,7 +56,7 @@ async fn test_property_get_performance() -> Result<()> {
 
 #[tokio::test]
 async fn test_property_get_or_performance() -> Result<()> {
-    setup_perf_test_env().await;
+    init_test().await;
 
     // Test both existing and non-existing properties
     rsproperties::set("existing.perf.prop", "existing_value")?;
@@ -101,7 +96,7 @@ async fn test_property_get_or_performance() -> Result<()> {
 
 #[tokio::test]
 async fn test_property_set_performance() -> Result<()> {
-    setup_perf_test_env().await;
+    init_test().await;
 
     let iterations = 100;
     let start = Instant::now();
@@ -127,7 +122,7 @@ async fn test_property_set_performance() -> Result<()> {
 
 #[tokio::test]
 async fn test_large_property_values() -> Result<()> {
-    setup_perf_test_env().await;
+    init_test().await;
 
     // Test with various sizes approaching PROP_VALUE_MAX
     let sizes = vec![10, 50, 80, rsproperties::wire::PROP_VALUE_MAX - 5];
@@ -159,7 +154,7 @@ async fn test_large_property_values() -> Result<()> {
 
 #[tokio::test]
 async fn test_concurrent_reads() -> Result<()> {
-    setup_perf_test_env().await;
+    init_test().await;
 
     // Set up test properties
     let num_props = 100;
@@ -213,7 +208,7 @@ async fn test_concurrent_reads() -> Result<()> {
 
 #[tokio::test]
 async fn test_concurrent_writes() -> Result<()> {
-    setup_perf_test_env().await;
+    init_test().await;
 
     let num_threads = 3;
     let writes_per_thread = 20;
@@ -268,7 +263,7 @@ async fn test_concurrent_writes() -> Result<()> {
 
 #[tokio::test]
 async fn test_mixed_read_write_workload() -> Result<()> {
-    setup_perf_test_env().await;
+    init_test().await;
 
     // Set up initial properties
     for i in 0..50 {
@@ -320,7 +315,7 @@ async fn test_mixed_read_write_workload() -> Result<()> {
 
 #[tokio::test]
 async fn test_property_name_patterns() -> Result<()> {
-    setup_perf_test_env().await;
+    init_test().await;
 
     // Test various property name patterns
     let patterns = vec![

@@ -88,22 +88,6 @@ fn test_get_nonexistent_properties() {
     println!("✓ get returns errors for non-existent properties");
 }
 
-/// The directory `ensure_init` leaves configured: on a host this binary's
-/// store, `temp_dir()/rsprops_it_comprehensive_tests_<pid>`
-/// (`tests/common/mod.rs`); on Android the default directory, because
-/// `ensure_init` does nothing there.
-#[cfg(any(feature = "builder", target_os = "android"))]
-fn expected_properties_dir() -> std::path::PathBuf {
-    if cfg!(target_os = "android") {
-        std::path::PathBuf::from(PROP_DIRNAME)
-    } else {
-        std::env::temp_dir().join(format!(
-            "rsprops_it_comprehensive_tests_{}",
-            std::process::id()
-        ))
-    }
-}
-
 #[cfg(any(feature = "builder", target_os = "android"))]
 #[test]
 fn test_dirname_function() {
@@ -118,7 +102,7 @@ fn test_dirname_function() {
     // Should be the directory `ensure_init` configured
     assert_eq!(
         dirname,
-        expected_properties_dir(),
+        common::store_dir(),
         "dirname should be the configured properties directory"
     );
 
@@ -201,7 +185,7 @@ fn test_thread_safety() {
     for i in 0..10 {
         let counter_clone = Arc::clone(&counter);
         let handle = thread::spawn(move || {
-            let expected_dir = expected_properties_dir();
+            let expected_dir = common::store_dir();
 
             // Each thread performs multiple property operations
             for j in 0..5 {

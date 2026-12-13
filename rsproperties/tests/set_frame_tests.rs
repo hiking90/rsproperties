@@ -21,7 +21,7 @@ mod common;
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rsproperties::wire::{
     PROP_ERROR, PROP_ERROR_INVALID_VALUE, PROP_MSG_SETPROP2, PROP_SUCCESS, PROP_VALUE_MAX,
@@ -55,21 +55,7 @@ fn read_bytes(stream: &mut impl Read, len: u32) -> Vec<u8> {
 /// Accept and reads have a 5 s deadline so a client bug fails the test
 /// instead of hanging it.
 fn serve_one_v2_frame(listener: &UnixListener, reply: i32) -> Frame {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut stream = loop {
-        match listener.accept() {
-            Ok((s, _)) => break s,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(Instant::now() < deadline, "no client connected within 5s");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => panic!("accept failed: {e}"),
-        }
-    };
-    stream.set_nonblocking(false).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    let mut stream = common::accept_within(listener, Duration::from_secs(5));
 
     let cmd = read_u32(&mut stream);
     let name_len = read_u32(&mut stream);
@@ -114,7 +100,6 @@ fn test_v2_set_frames() {
     rsproperties::init(PropertyConfig::new().socket_dir(dir.path())).expect("init");
 
     let listener = UnixListener::bind(dir.path().join(PROPERTY_SERVICE_SOCKET_NAME)).unwrap();
-    listener.set_nonblocking(true).unwrap();
 
     // Phase 1 — accepted inputs reach the service unchanged.
     let long_ro = "r".repeat(1000);

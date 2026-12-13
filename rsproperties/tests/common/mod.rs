@@ -91,6 +91,34 @@ pub fn socket_test_dir(tag: &str, suffix_len: usize) -> TempDir {
     );
 }
 
+/// Accepts one connection on `listener` within `limit`, and returns it
+/// blocking, with `limit` as its read timeout: a client that never
+/// connects or never writes fails the test instead of hanging it.
+#[allow(dead_code)]
+pub fn accept_within(
+    listener: &std::os::unix::net::UnixListener,
+    limit: std::time::Duration,
+) -> std::os::unix::net::UnixStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = std::time::Instant::now() + limit;
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no client connected within {limit:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => panic!("accept failed: {e}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(limit)).unwrap();
+    stream
+}
+
 /// Copies the fixture `src` into `into` (created if missing) with mode
 /// 0644 and returns the copy's path.
 ///
@@ -117,6 +145,52 @@ pub fn copy_fixture_0644(src: &Path, into: &Path) -> PathBuf {
     dst
 }
 
+/// A `property_contexts` with one entry: `test.` is `test_prop`.
+#[allow(dead_code)]
+pub const TEST_CONTEXTS: &[u8] = b"test. u:object_r:test_prop:s0 prefix string\n";
+
+/// Writes `contexts` as `<dir>/property_contexts` (creating `dir`) and
+/// returns its trie, with `default_prop` and `string` as the defaults.
+#[cfg(feature = "builder")]
+#[allow(dead_code)]
+pub fn trie_for(dir: &Path, contexts: &[u8]) -> Vec<u8> {
+    use rsproperties::{build_trie, MatchKeyword, PropertyInfoEntry};
+
+    std::fs::create_dir_all(dir).unwrap();
+    let contexts_path = dir.join("property_contexts");
+    std::fs::write(&contexts_path, contexts).unwrap();
+    let (entries, errors) =
+        PropertyInfoEntry::parse_from_file(&contexts_path, MatchKeyword::Unchecked).unwrap();
+    assert!(errors.is_empty(), "parse errors: {errors:?}");
+    build_trie(&entries, "u:object_r:default_prop:s0", "string").unwrap()
+}
+
+/// Publishes the trie of [`TEST_CONTEXTS`] as `<dir>/property_info`.
+/// Through the writer lock, so the mode is 0444 whatever the umask: a
+/// plain `File::create` under umask 002 makes a group-writable file that
+/// readers refuse.
+#[cfg(feature = "builder")]
+#[allow(dead_code)]
+pub fn build_property_info(dir: &Path) {
+    let trie = trie_for(dir, TEST_CONTEXTS);
+    rsproperties::AreaWriterLock::acquire(dir)
+        .unwrap()
+        .publish_property_info(&trie, None)
+        .unwrap();
+}
+
+/// Writer on `dir` with [`TEST_CONTEXTS`], holding `test.x = value`.
+#[cfg(feature = "builder")]
+#[allow(dead_code)]
+pub fn writer(dir: &Path, value: &str) -> rsproperties::SystemProperties {
+    let trie = trie_for(dir, TEST_CONTEXTS);
+    let lock = rsproperties::AreaWriterLock::acquire(dir).unwrap();
+    lock.publish_property_info(&trie, None).unwrap();
+    let mut props = rsproperties::SystemProperties::new_area_locked(lock).unwrap();
+    props.add("test.x", value).unwrap();
+    props
+}
+
 /// Points the global reader at this binary's store and asserts that the
 /// store loads.
 #[cfg(any(feature = "builder", target_os = "android"))]
@@ -124,6 +198,18 @@ pub fn copy_fixture_0644(src: &Path, into: &Path) -> PathBuf {
 pub fn init_test() {
     #[cfg(not(target_os = "android"))]
     host::init();
+}
+
+/// The directory [`init_test`] leaves configured: on a host this binary's
+/// store, `temp_dir()/rsprops_it_<test>_<pid>`; on Android
+/// [`rsproperties::PROP_DIRNAME`], because `init_test` does nothing there.
+#[cfg(any(feature = "builder", target_os = "android"))]
+#[allow(dead_code)]
+pub fn store_dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    return PathBuf::from(rsproperties::PROP_DIRNAME);
+    #[cfg(not(target_os = "android"))]
+    host::store_dir()
 }
 
 #[cfg(all(feature = "builder", not(target_os = "android")))]
@@ -140,9 +226,8 @@ mod host {
     pub(super) fn init() {
         static INIT: Once = Once::new();
         INIT.call_once(|| {
-            let prefix = fixture_prefix();
-            let dir = std::env::temp_dir().join(format!("{prefix}{}", std::process::id()));
-            sweep_dead_fixtures(&prefix, &dir);
+            let dir = store_dir();
+            sweep_dead_fixtures(&fixture_prefix(), &dir);
             build_store(&dir);
             rsproperties::init(
                 PropertyConfig::new()
@@ -152,6 +237,11 @@ mod host {
             .expect("init_test: init");
             rsproperties::system_properties().expect("init_test: the store must load");
         });
+    }
+
+    /// This binary's store: `temp_dir()/rsprops_it_<test>_<pid>`.
+    pub(super) fn store_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("{}{}", fixture_prefix(), std::process::id()))
     }
 
     /// `rsprops_it_<test>_`, where `<test>` is the executable stem without

@@ -8,29 +8,8 @@
 
 mod common;
 
-use std::path::Path;
-
-use common::TempDir;
-use rsproperties::{
-    build_trie, AreaWriterLock, Error, MatchKeyword, PropertyInfoEntry, SystemProperties,
-};
-
-/// Writer on `dir` with one context, holding `test.x = value`.
-fn writer(dir: &Path, value: &str) -> SystemProperties {
-    std::fs::create_dir_all(dir).unwrap();
-    let contexts = dir.join("property_contexts");
-    std::fs::write(&contexts, "test. u:object_r:test_prop:s0 prefix string\n").unwrap();
-    let (entries, errors) =
-        PropertyInfoEntry::parse_from_file(&contexts, MatchKeyword::Unchecked).unwrap();
-    assert!(errors.is_empty(), "{errors:?}");
-    let trie = build_trie(&entries, "u:object_r:default_prop:s0", "string").unwrap();
-
-    let lock = AreaWriterLock::acquire(dir).unwrap();
-    lock.publish_property_info(&trie, None).unwrap();
-    let mut props = SystemProperties::new_area_locked(lock).unwrap();
-    props.add("test.x", value).unwrap();
-    props
-}
+use common::{writer, TempDir};
+use rsproperties::{Error, SystemProperties};
 
 /// Two directories are read in one process, and neither read goes through
 /// `init` or the process-wide reader.

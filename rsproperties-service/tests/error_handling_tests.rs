@@ -12,14 +12,9 @@
 mod common;
 use common::init_test;
 
-async fn setup_test_env() {
-    let _ = env_logger::builder().is_test(true).try_init();
-    init_test().await;
-}
-
 #[tokio::test]
 async fn test_get_parsed_error_types() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Test NotFound error
     let non_existent_prop = "absolutely.does.not.exist";
@@ -52,7 +47,7 @@ async fn test_get_parsed_error_types() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_numeric_overflow_edge_cases() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Test values that overflow smaller integer types
     let overflow_cases = [
@@ -85,7 +80,7 @@ async fn test_numeric_overflow_edge_cases() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_floating_point_special_values() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let special_values = [
         ("infinity", "inf"),
@@ -133,7 +128,7 @@ async fn test_floating_point_special_values() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_string_parsing_edge_cases() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let edge_cases = [
         ("empty_string", ""),
@@ -204,7 +199,7 @@ async fn test_string_parsing_edge_cases() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_property_name_edge_cases() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // (case, name, accepted). The outcome follows from
     // `wire::validate_property_name`, which the client runs before
@@ -264,7 +259,7 @@ async fn test_property_name_edge_cases() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_property_value_size_limits() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let size_cases = [
         ("small", "x".repeat(10)),
@@ -300,7 +295,7 @@ async fn test_property_value_size_limits() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_concurrent_error_scenarios() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let num_tasks = 10;
 
@@ -354,7 +349,7 @@ async fn test_concurrent_error_scenarios() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_api_contract_validation() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Test that API contracts are maintained
 
@@ -410,7 +405,7 @@ async fn test_api_contract_validation() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_memory_usage_patterns() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Test that repeated operations don't cause memory issues
     let num_iterations = 100;
@@ -442,7 +437,7 @@ async fn test_memory_usage_patterns() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_error_message_quality() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Test that error messages are informative
 
@@ -491,7 +486,7 @@ async fn test_error_message_quality() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_type_conversion_boundaries() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Test conversion at type boundaries
     let boundary_tests = [
@@ -561,7 +556,7 @@ async fn test_type_conversion_boundaries() -> anyhow::Result<()> {
 #[tokio::test]
 async fn test_service_rejections_carry_init_codes() -> anyhow::Result<()> {
     use rsproperties::SetRejection;
-    setup_test_env().await;
+    init_test().await;
 
     let reason_of = |result: rsproperties::Result<()>| match result {
         Err(rsproperties::Error::SetRejected { reason, .. }) => Some(reason),

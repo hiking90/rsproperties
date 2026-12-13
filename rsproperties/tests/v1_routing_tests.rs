@@ -17,9 +17,9 @@
 mod common;
 
 use std::io::Read;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rsproperties::wire::{PROP_MSG_SETPROP, PROP_NAME_MAX, PROP_VALUE_MAX};
 use rsproperties::{
@@ -29,29 +29,11 @@ use rsproperties::{
 const V1_FRAME_LEN: usize = 4 + PROP_NAME_MAX + PROP_VALUE_MAX;
 
 /// Accepts one connection, reads a full V1 frame, and closes the stream
-/// (the close is the V1 ack). Non-blocking accept with a deadline so a
+/// (the close is the V1 ack). Accept and read have a 5 s deadline so a
 /// routing bug fails the test instead of hanging it.
 fn serve_one_v1_frame(listener: UnixListener) -> std::thread::JoinHandle<Vec<u8>> {
-    listener.set_nonblocking(true).unwrap();
     std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut stream: UnixStream = loop {
-            match listener.accept() {
-                Ok((s, _)) => break s,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "no client connected to this socket within 5s"
-                    );
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(e) => panic!("accept failed: {e}"),
-            }
-        };
-        stream.set_nonblocking(false).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        let mut stream = common::accept_within(&listener, Duration::from_secs(5));
         let mut frame = vec![0u8; V1_FRAME_LEN];
         stream.read_exact(&mut frame).expect("read full V1 frame");
         frame // dropping the stream closes it — the V1 implicit ack

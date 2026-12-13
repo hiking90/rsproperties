@@ -13,14 +13,9 @@
 mod common;
 use common::init_test;
 
-async fn setup_test_env() {
-    let _ = env_logger::builder().is_test(true).try_init();
-    init_test().await;
-}
-
 #[tokio::test]
 async fn test_get_with_default_nonexistent_property() {
-    setup_test_env().await;
+    init_test().await;
 
     let prop_name = "nonexistent.test.property";
     let default_value = "default_test_value";
@@ -31,7 +26,7 @@ async fn test_get_with_default_nonexistent_property() {
 
 #[tokio::test]
 async fn test_get_with_default_empty_default() {
-    setup_test_env().await;
+    init_test().await;
 
     let prop_name = "another.nonexistent.property";
     let default_value = "";
@@ -42,7 +37,7 @@ async fn test_get_with_default_empty_default() {
 
 #[tokio::test]
 async fn test_get_nonexistent_property() {
-    setup_test_env().await;
+    init_test().await;
 
     let prop_name = "definitely.does.not.exist";
     let result: Result<String, _> = rsproperties::get(prop_name);
@@ -58,7 +53,7 @@ mod builder_tests {
 
     #[tokio::test]
     async fn test_set_and_get_property() -> anyhow::Result<()> {
-        setup_test_env().await;
+        init_test().await;
 
         let prop_name = "test.set.property";
         let prop_value = "test_value_123";
@@ -79,7 +74,7 @@ mod builder_tests {
 
     #[tokio::test]
     async fn test_set_property_with_special_characters() -> anyhow::Result<()> {
-        setup_test_env().await;
+        init_test().await;
 
         let prop_name = "test.special.chars";
         let prop_value = "value with spaces and symbols: !@#$%^&*()";
@@ -93,7 +88,7 @@ mod builder_tests {
 
     #[tokio::test]
     async fn test_update_existing_property() -> anyhow::Result<()> {
-        setup_test_env().await;
+        init_test().await;
 
         let prop_name = "test.update.property";
         let initial_value = "initial_value";
@@ -114,7 +109,7 @@ mod builder_tests {
 
     #[tokio::test]
     async fn test_set_invalid_property_name() {
-        setup_test_env().await;
+        init_test().await;
 
         // The client rejects an empty name before connecting.
         let result = rsproperties::set("", "value");
@@ -126,7 +121,7 @@ mod builder_tests {
 
     #[tokio::test]
     async fn test_multiple_properties() -> anyhow::Result<()> {
-        setup_test_env().await;
+        init_test().await;
 
         let properties = vec![
             ("test.prop.one", "value1"),
@@ -155,7 +150,7 @@ mod linux_specific_tests {
 
     #[tokio::test]
     async fn test_set_and_get_persist_prefix() -> anyhow::Result<()> {
-        setup_test_env().await;
+        init_test().await;
 
         let prop_name = "persist.test.property";
         let prop_value = "persistent_value";
@@ -177,7 +172,7 @@ mod error_handling_tests {
 
     #[tokio::test]
     async fn test_get_with_very_long_property_name() {
-        setup_test_env().await;
+        init_test().await;
 
         // Create a very long property name
         let long_name = "a".repeat(1000);
@@ -190,7 +185,7 @@ mod error_handling_tests {
 
     #[tokio::test]
     async fn test_set_property_with_max_value_length() {
-        setup_test_env().await;
+        init_test().await;
 
         let prop_name = "test.max.value";
         // Create a value close to PROP_VALUE_MAX
@@ -203,7 +198,7 @@ mod error_handling_tests {
 
     #[tokio::test]
     async fn test_set_property_exceeding_max_value_length() {
-        setup_test_env().await;
+        init_test().await;
 
         let prop_name = "test.exceeding.max";
         // Create a value that exceeds PROP_VALUE_MAX
@@ -227,7 +222,7 @@ mod concurrency_tests {
 
     #[tokio::test]
     async fn test_concurrent_property_access() -> anyhow::Result<()> {
-        setup_test_env().await;
+        init_test().await;
 
         let prop_name = "test.concurrent.property";
         let prop_value = "concurrent_value";
@@ -260,7 +255,7 @@ mod concurrency_tests {
 
     #[tokio::test]
     async fn test_concurrent_property_updates() -> anyhow::Result<()> {
-        setup_test_env().await;
+        init_test().await;
 
         let prop_name = "test.concurrent.updates";
 

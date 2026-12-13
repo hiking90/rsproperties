@@ -14,15 +14,10 @@
 mod common;
 use common::init_test;
 
-async fn setup_test_env() {
-    let _ = env_logger::builder().is_test(true).try_init();
-    init_test().await;
-}
-
 /// Test the complete workflow: set numeric types and parse them back
 #[tokio::test]
 async fn test_numeric_round_trip() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let test_cases = [
         ("i8", i8::MIN as i64, i8::MAX as i64),
@@ -59,7 +54,7 @@ async fn test_numeric_round_trip() -> anyhow::Result<()> {
 /// Test floating point precision through set/get cycle
 #[tokio::test]
 async fn test_float_precision_round_trip() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let test_cases = [
         ("pi", std::f64::consts::PI),
@@ -96,7 +91,7 @@ async fn test_float_precision_round_trip() -> anyhow::Result<()> {
 /// Test that set produces consistent results for string values
 #[tokio::test]
 async fn test_string_consistency() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let test_strings = [
         "simple_string",
@@ -132,7 +127,7 @@ async fn test_string_consistency() -> anyhow::Result<()> {
 /// Test mixed data type operations on the same property
 #[tokio::test]
 async fn test_property_type_overwriting() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let prop_name = "test.type_overwriting.mixed";
 
@@ -169,7 +164,7 @@ async fn test_property_type_overwriting() -> anyhow::Result<()> {
 /// Test error propagation and handling across the API
 #[tokio::test]
 async fn test_error_handling_integration() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Test 1: Parse non-existent property
     let non_existent = "definitely.does.not.exist.anywhere";
@@ -211,7 +206,7 @@ async fn test_error_handling_integration() -> anyhow::Result<()> {
 /// Test performance and consistency under concurrent operations
 #[tokio::test]
 async fn test_concurrent_mixed_operations() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let num_tasks = 20;
     let operations_per_task = 10;
@@ -272,7 +267,7 @@ async fn test_concurrent_mixed_operations() -> anyhow::Result<()> {
 /// Test edge cases for numeric parsing
 #[tokio::test]
 async fn test_numeric_edge_cases() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Test boundary values for different integer types
     let edge_cases = [
@@ -303,7 +298,7 @@ async fn test_numeric_edge_cases() -> anyhow::Result<()> {
 /// Test boolean parsing with various string representations
 #[tokio::test]
 async fn test_boolean_string_variations() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // `bool` reads with libbase `ParseBool`: five spellings each way,
     // case-sensitive.
@@ -370,7 +365,7 @@ async fn test_boolean_string_variations() -> anyhow::Result<()> {
 /// Test type safety guarantees
 #[tokio::test]
 async fn test_type_safety() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let prop_name = "test.type_safety.value";
 
@@ -408,7 +403,7 @@ async fn test_type_safety() -> anyhow::Result<()> {
 /// Test API behavior with real-world Android property patterns
 #[tokio::test]
 async fn test_android_property_patterns() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let test_cases = [
         // SDK version
@@ -453,7 +448,7 @@ async fn test_android_property_patterns() -> anyhow::Result<()> {
 /// Benchmark-style test to ensure reasonable performance
 #[tokio::test]
 async fn test_performance_characteristics() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let num_operations = 100; // Reduced from 1000 to avoid property service limits
     let start_time = std::time::Instant::now();

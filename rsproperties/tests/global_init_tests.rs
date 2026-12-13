@@ -12,68 +12,40 @@
 
 #![cfg(all(feature = "builder", not(target_os = "android")))]
 
-use std::path::{Path, PathBuf};
+mod common;
 
-use rsproperties::{
-    build_trie, AreaWriterLock, Error, MatchKeyword, PropertyConfig, PropertyInfoEntry,
-    SystemProperties,
-};
-
-struct Dir(PathBuf);
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Writer on `dir` with one context, holding `test.x = 1`.
-fn writer(dir: &Path) -> SystemProperties {
-    std::fs::create_dir_all(dir).unwrap();
-    let contexts = dir.join("property_contexts");
-    std::fs::write(&contexts, "test. u:object_r:test_prop:s0 prefix string\n").unwrap();
-    let (entries, errors) =
-        PropertyInfoEntry::parse_from_file(&contexts, MatchKeyword::Unchecked).unwrap();
-    assert!(errors.is_empty(), "{errors:?}");
-    let trie = build_trie(&entries, "u:object_r:default_prop:s0", "string").unwrap();
-
-    let lock = AreaWriterLock::acquire(dir).unwrap();
-    lock.publish_property_info(&trie, None).unwrap();
-    let mut props = SystemProperties::new_area_locked(lock).unwrap();
-    props.add("test.x", "1").unwrap();
-    props
-}
+use common::{writer, TempDir};
+use rsproperties::{Error, PropertyConfig};
 
 #[test]
 fn init_is_set_once_and_the_reader_retries() {
-    let dir = Dir(std::env::temp_dir().join(format!("rsprops_global_init_{}", std::process::id())));
-    let _ = std::fs::remove_dir_all(&dir.0);
-    let socket = dir.0.join("sockets");
+    let dir = TempDir::new("rsprops_global_init");
+    let socket = dir.path().join("sockets");
 
     // A refused call sets neither directory: the socket dir conflicts, so
     // the properties dir named with it stays unset.
     rsproperties::init(PropertyConfig::new().socket_dir(&socket)).unwrap();
     let err = rsproperties::init(
         PropertyConfig::new()
-            .properties_dir(dir.0.join("other"))
+            .properties_dir(dir.path().join("other"))
             .socket_dir(socket.join("other")),
     )
     .unwrap_err();
     assert!(matches!(err, Error::AlreadyInitialized(_)), "{err:?}");
     rsproperties::init(
         PropertyConfig::new()
-            .properties_dir(&dir.0)
+            .properties_dir(dir.path())
             .socket_dir(&socket),
     )
     .expect("the refused call left the properties dir unset");
 
     // The same directories again succeed; a different one fails.
-    rsproperties::init(PropertyConfig::new().properties_dir(&dir.0)).unwrap();
+    rsproperties::init(PropertyConfig::new().properties_dir(dir.path())).unwrap();
     rsproperties::init(PropertyConfig::new().socket_dir(&socket)).unwrap();
-    let err =
-        rsproperties::init(PropertyConfig::new().properties_dir(dir.0.join("other"))).unwrap_err();
+    let err = rsproperties::init(PropertyConfig::new().properties_dir(dir.path().join("other")))
+        .unwrap_err();
     assert!(matches!(err, Error::AlreadyInitialized(_)), "{err:?}");
-    assert_eq!(rsproperties::properties_dir(), dir.0);
+    assert_eq!(rsproperties::properties_dir(), dir.path());
     assert_eq!(rsproperties::socket_dir(), socket);
 
     // No store yet: the reader fails each time, without caching the error.
@@ -94,7 +66,7 @@ fn init_is_set_once_and_the_reader_retries() {
     );
 
     // The store appears: the next access opens it.
-    let _writer = writer(&dir.0);
+    let _writer = writer(dir.path(), "1");
     let props = rsproperties::system_properties().expect("store created after the first try");
     assert_eq!(props.get("test.x").unwrap(), "1");
     assert_eq!(rsproperties::get::<String>("test.x").unwrap(), "1");

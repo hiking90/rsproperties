@@ -11,14 +11,9 @@
 mod common;
 use common::init_test;
 
-async fn setup_test_env() {
-    let _ = env_logger::builder().is_test(true).try_init();
-    init_test().await;
-}
-
 #[tokio::test]
 async fn test_get_parsed_with_default_integers() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Test with existing integer property
     let prop_name = "test.parsed.int";
@@ -40,7 +35,7 @@ async fn test_get_parsed_with_default_integers() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_get_parsed_with_default_nonexistent_property() {
-    setup_test_env().await;
+    init_test().await;
 
     let prop_name = "nonexistent.parsed.property";
     let default_value = 123;
@@ -51,7 +46,7 @@ async fn test_get_parsed_with_default_nonexistent_property() {
 
 #[tokio::test]
 async fn test_get_parsed_with_default_invalid_parsing() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Set a property with non-numeric value
     let prop_name = "test.parsed.invalid";
@@ -67,7 +62,7 @@ async fn test_get_parsed_with_default_invalid_parsing() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_get_parsed_with_default_booleans() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // `bool` reads with libbase `ParseBool`, which is case-sensitive.
     let valid_cases = [
@@ -116,7 +111,7 @@ async fn test_get_parsed_with_default_booleans() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_get_parsed_with_default_floats() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let prop_name = "test.parsed.float";
     let test_value = std::f64::consts::PI;
@@ -135,7 +130,7 @@ async fn test_get_parsed_with_default_floats() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_get_parsed_success() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Test successful parsing of various types
     let prop_name_int = "test.get_parsed.int";
@@ -158,7 +153,7 @@ async fn test_get_parsed_success() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_get_parsed_nonexistent_property() {
-    setup_test_env().await;
+    init_test().await;
 
     let prop_name = "completely.nonexistent.property";
     let result: Result<i32, _> = rsproperties::get(prop_name);
@@ -171,7 +166,7 @@ async fn test_get_parsed_nonexistent_property() {
 
 #[tokio::test]
 async fn test_get_parsed_parsing_error() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Set a property with invalid value for parsing
     let prop_name = "test.get_parsed.invalid";
@@ -189,7 +184,7 @@ async fn test_get_parsed_parsing_error() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_get_parsed_empty_property() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Set a property with empty value
     let prop_name = "test.get_parsed.empty";
@@ -225,7 +220,7 @@ async fn test_get_parsed_empty_property() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_get_parsed_complex_types() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Test parsing of complex numeric types
     let prop_name = "test.parsed.complex";
@@ -247,7 +242,7 @@ async fn test_get_parsed_complex_types() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_get_parsed_edge_cases() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Test edge cases for parsing
     let test_cases = [
@@ -271,7 +266,7 @@ async fn test_get_parsed_edge_cases() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_get_parsed_with_whitespace() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Neither `set` nor `get` trims the value, so the stored value keeps
     // its spaces and `i32::from_str` rejects it.
@@ -293,7 +288,7 @@ async fn test_get_parsed_with_whitespace() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_parsed_api_type_safety() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let prop_name = "test.type_safety";
     let test_value = "42";
@@ -315,7 +310,7 @@ async fn test_parsed_api_type_safety() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_parsed_api_with_real_world_properties() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Test with property names that simulate real Android system properties
     let test_cases = [
