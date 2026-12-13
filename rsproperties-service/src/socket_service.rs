@@ -1739,71 +1739,17 @@ impl SocketService {
         // The codes are init's: a field that cannot be
         // read (including a length over the limit, which init's
         // `RecvString` also refuses) is `PROP_ERROR_READ_DATA`.
-        // (`send_response` results are ignored: the peer may already be
-        // gone, which is fine — the response is best-effort, and `?` would
-        // replace the real error with a write failure.)
-        let name_len = match Self::read_u32(stream).await {
-            Ok(len) => len,
-            Err(e) => {
-                let _ = Self::send_response(stream, PROP_ERROR_READ_DATA).await;
-                return Err(e);
-            }
-        };
-        trace!("Name length: {name_len}");
-
-        if name_len as usize > MAX_WIRE_NAME_LEN {
-            error!("Name length too large: {name_len} (max {MAX_WIRE_NAME_LEN})");
-            let _ = Self::send_response(stream, PROP_ERROR_READ_DATA).await;
-            return Err(Error::FileValidation(format!(
-                "Name length too large: {name_len}"
-            )));
-        }
-
+        //
         // init reads both fields (`RecvString` twice) before it checks
         // either, so a field that cannot be read (`PROP_ERROR_READ_DATA`)
         // is answered at once, while bytes that are not a valid string
         // (interior NUL, not UTF-8) are kept until both fields are in and
         // then checked in init's order: name first.
-        let name = match Self::read_string(stream, name_len as usize).await {
-            Err(e @ Error::Io(_)) => {
-                let _ = Self::send_response(stream, PROP_ERROR_READ_DATA).await;
-                return Err(e);
-            }
-            name => name,
-        };
-
-        // Read value length and value
-        let value_len = match Self::read_u32(stream).await {
-            Ok(len) => len,
-            Err(e) => {
-                let _ = Self::send_response(stream, PROP_ERROR_READ_DATA).await;
-                return Err(e);
-            }
-        };
-        trace!("Value length: {value_len}");
-
-        if value_len as usize > MAX_WIRE_VALUE_LEN {
-            error!("Value length too large: {value_len} (max {MAX_WIRE_VALUE_LEN})");
-            // Best-effort — see the name-length branch above.
-            let _ = Self::send_response(stream, PROP_ERROR_READ_DATA).await;
-            return Err(Error::FileValidation(format!(
-                "Value length too large: {value_len}"
-            )));
-        }
-
-        let value = match Self::read_string(stream, value_len as usize).await {
-            Err(e @ Error::Io(_)) => {
-                let _ = Self::send_response(stream, PROP_ERROR_READ_DATA).await;
-                return Err(e);
-            }
-            value => value,
-        };
+        let name = Self::read_field(stream, "Name", MAX_WIRE_NAME_LEN).await?;
+        let value = Self::read_field(stream, "Value", MAX_WIRE_VALUE_LEN).await?;
         let name = match name {
             Ok(name) => name,
-            Err(e) => {
-                let _ = Self::send_response(stream, PROP_ERROR_INVALID_NAME).await;
-                return Err(e);
-            }
+            Err(e) => return Self::refuse(stream, PROP_ERROR_INVALID_NAME, e).await,
         };
         debug!("Property name: {name:?}");
         let value = match value {
@@ -1815,11 +1761,40 @@ impl SocketService {
                 } else {
                     PROP_ERROR_INVALID_VALUE
                 };
-                let _ = Self::send_response(stream, code).await;
-                return Err(e);
+                return Self::refuse(stream, code, e).await;
             }
         };
         Ok((name, value))
+    }
+
+    /// Reads one length-prefixed field of a SETPROP2 request (`what` names
+    /// it in logs and errors). A field that cannot be read, or whose length
+    /// is over `max`, is answered with `PROP_ERROR_READ_DATA` and is the
+    /// outer `Err`. Bytes that are not a valid string (interior NUL, not
+    /// UTF-8) are the inner `Err`, for the caller to answer once both
+    /// fields are in.
+    async fn read_field(stream: &mut UnixStream, what: &str, max: usize) -> Result<Result<String>> {
+        let len = match Self::read_u32(stream).await {
+            Ok(len) => len,
+            Err(e) => return Self::refuse(stream, PROP_ERROR_READ_DATA, e).await,
+        };
+        trace!("{what} length: {len}");
+        if len as usize > max {
+            error!("{what} length too large: {len} (max {max})");
+            let e = Error::FileValidation(format!("{what} length too large: {len}"));
+            return Self::refuse(stream, PROP_ERROR_READ_DATA, e).await;
+        }
+        match Self::read_string(stream, len as usize).await {
+            Err(e @ Error::Io(_)) => Self::refuse(stream, PROP_ERROR_READ_DATA, e).await,
+            field => Ok(field),
+        }
+    }
+
+    /// Answers `code` and returns `e`. The reply is best-effort: the peer
+    /// may already be gone, and a write failure must not replace `e`.
+    async fn refuse<T>(stream: &mut UnixStream, code: i32, e: Error) -> Result<T> {
+        let _ = Self::send_response(stream, code).await;
+        Err(e)
     }
 
     /// Reads a u32 value from the stream
