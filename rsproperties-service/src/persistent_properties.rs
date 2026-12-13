@@ -735,22 +735,7 @@ mod tests {
         assert_eq!(decode(&[]).unwrap(), Vec::<Record>::new());
     }
 
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("{label}_{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_support::TempDir;
 
     #[test]
     fn load_applies_staged_next_boot_records() {

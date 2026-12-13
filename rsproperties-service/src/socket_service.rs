@@ -1994,6 +1994,19 @@ pub(crate) mod tests {
         );
     }
 
+    /// Puts `SIGPIPE` back to `SIG_DFL`, as a C/JNI host leaves it (libtest
+    /// ignores it). Only in a [`run_in_child`] child: the disposition is
+    /// process-wide.
+    pub(crate) fn restore_default_sigpipe() {
+        assert!(in_child(), "SIGPIPE is process-wide: call it in a child");
+        // SAFETY: `libc::signal` is the libc crate's declaration of C
+        // `signal` for this target. `SIG_DFL` installs no handler, so no
+        // Rust code runs in signal context. The disposition is
+        // process-wide; this child process runs only one test (`--exact`).
+        let prev = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        assert_ne!(prev, libc::SIG_ERR, "signal(SIGPIPE, SIG_DFL) failed");
+    }
+
     /// Whether SELinux is on: its filesystem is mounted.
     fn selinux_enabled() -> bool {
         Path::new("/sys/fs/selinux/enforce").exists()
@@ -2654,12 +2667,7 @@ pub(crate) mod tests {
             );
             return;
         }
-        // SAFETY: `libc::signal` is the libc crate's declaration of C
-        // `signal` for this target. `SIG_DFL` installs no handler, so no
-        // Rust code runs in signal context. The disposition is
-        // process-wide; this child process runs only this test (`--exact`).
-        let prev = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
-        assert_ne!(prev, libc::SIG_ERR, "signal(SIGPIPE, SIG_DFL) failed");
+        restore_default_sigpipe();
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2779,12 +2787,29 @@ pub(crate) mod tests {
         (actor_ref, count, types)
     }
 
-    fn v2_frame(name: &str, value: &str) -> Vec<u8> {
+    /// A SETPROP2 frame for `name` = `value`.
+    pub(crate) fn v2_frame(name: &str, value: &str) -> Vec<u8> {
         let mut frame = PROP_MSG_SETPROP2.to_ne_bytes().to_vec();
         frame.extend_from_slice(&(name.len() as u32).to_ne_bytes());
         frame.extend_from_slice(name.as_bytes());
         frame.extend_from_slice(&(value.len() as u32).to_ne_bytes());
         frame.extend_from_slice(value.as_bytes());
+        frame
+    }
+
+    /// A whole V1 frame for `name` = `value`: the command word, then the
+    /// name and the value each NUL-padded to `PROP_NAME_MAX` and
+    /// `PROP_VALUE_MAX` bytes.
+    pub(crate) fn v1_frame(name: &str, value: &str) -> Vec<u8> {
+        let mut frame = PROP_MSG_SETPROP.to_ne_bytes().to_vec();
+        for (field, len) in [
+            (name, rsproperties::wire::PROP_NAME_MAX),
+            (value, rsproperties::wire::PROP_VALUE_MAX),
+        ] {
+            let mut buf = vec![0u8; len];
+            buf[..field.len()].copy_from_slice(field.as_bytes());
+            frame.extend_from_slice(&buf);
+        }
         frame
     }
 
@@ -2957,15 +2982,7 @@ pub(crate) mod tests {
         // A whole V1 frame (command word, `PROP_NAME_MAX` name bytes,
         // `PROP_VALUE_MAX` value bytes): refused like an unknown command,
         // where init applies it.
-        let mut v1 = PROP_MSG_SETPROP.to_ne_bytes().to_vec();
-        for (field, len) in [
-            ("test.v1.refused", rsproperties::wire::PROP_NAME_MAX),
-            ("1", rsproperties::wire::PROP_VALUE_MAX),
-        ] {
-            let mut buf = vec![0u8; len];
-            buf[..field.len()].copy_from_slice(field.as_bytes());
-            v1.extend_from_slice(&buf);
-        }
+        let v1 = v1_frame("test.v1.refused", "1");
         assert_eq!(
             exchange(&v1, service.clone(), None).await,
             PROP_ERROR_INVALID_CMD

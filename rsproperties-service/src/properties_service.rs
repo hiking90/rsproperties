@@ -510,23 +510,7 @@ mod tests {
     /// Mode of the published `property_info`, matching AOSP init.
     const PROPERTY_INFO_MODE: u32 = 0o444;
 
-    /// Per-test directory under the system temp dir, removed on drop.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("{label}_{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_support::TempDir;
 
     /// [`init_system_properties_sync`] with the writer lock of `dir`, taken
     /// first as `run` does.

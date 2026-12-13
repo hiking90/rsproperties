@@ -305,7 +305,7 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
 
-    use crate::socket_service::tests::{in_child, run_in_child};
+    use crate::socket_service::tests::{in_child, restore_default_sigpipe, run_in_child};
 
     /// A client's end with a read timeout, and the service's end as the
     /// connection task hands it over.
@@ -448,12 +448,7 @@ mod tests {
             );
             return;
         }
-        // SAFETY: `libc::signal` is the libc crate's declaration of C
-        // `signal` for this target. `SIG_DFL` installs no handler, so no
-        // Rust code runs in signal context. The disposition is
-        // process-wide; this child process runs only this test (`--exact`).
-        let prev = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
-        assert_ne!(prev, libc::SIG_ERR, "signal(SIGPIPE, SIG_DFL) failed");
+        restore_default_sigpipe();
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
