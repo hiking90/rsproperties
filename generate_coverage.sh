@@ -31,8 +31,14 @@ export CARGO_INCREMENTAL=0
 # RUSTFLAGS tells rustc to instrument the code for coverage
 export RUSTFLAGS="-C instrument-coverage"
 # LLVM_PROFILE_FILE specifies the pattern for the raw coverage data files
-# %p creates a file per process, and %m adds a unique hash per module
-export LLVM_PROFILE_FILE="target/coverage/profraws/coverage-%p-%m.profraw"
+# %p creates a file per process, and %m adds a unique hash per module.
+# Absolute: cargo test runs each test binary from its package directory, so a
+# relative path would leave the test profiles under rsproperties*/target/,
+# where grcov does not read them
+export LLVM_PROFILE_FILE="$PWD/target/coverage/profraws/coverage-%p-%m.profraw"
+# Test binaries must land under target/debug, where grcov looks, even when the
+# user's cargo config sets build.build-dir elsewhere
+export CARGO_BUILD_BUILD_DIR="$PWD/target"
 
 # Create directories for coverage data and report
 echo "Creating coverage directories..."
@@ -69,6 +75,7 @@ echo "You might need to adjust grcov arguments (e.g., --ignore patterns) for you
 unset CARGO_INCREMENTAL
 unset RUSTFLAGS
 unset LLVM_PROFILE_FILE
+unset CARGO_BUILD_BUILD_DIR
 
 rm -rf ./target/debug/*
 
