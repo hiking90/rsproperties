@@ -292,6 +292,36 @@ mod properties_service;
 mod property_type;
 mod socket_service;
 
+#[cfg(test)]
+mod test_support {
+    use std::path::PathBuf;
+
+    /// Per-test directory, removed on drop. Tests of one binary run in
+    /// parallel in one process and share the pid in the dir name, so each
+    /// test passes its own label.
+    pub(crate) struct TempDir(pub(crate) PathBuf);
+
+    impl TempDir {
+        /// `<temp_dir>/<label>_<pid>`, empty.
+        pub(crate) fn new(label: &str) -> Self {
+            Self::at(std::env::temp_dir().join(format!("{label}_{}", std::process::id())))
+        }
+
+        /// `dir`, empty: a leftover of an earlier run is removed first.
+        pub(crate) fn at(dir: PathBuf) -> Self {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
 // Compiles the Rust blocks of this crate's README as doctests. The README
 // is attached only under `cfg(doctest)`, so docs.rs shows the `//!` text
 // above, and the path stays inside the package.
@@ -1898,12 +1928,17 @@ mod tests {
 
     use rsproperties::wire::{
         PROP_ERROR_HANDLE_CONTROL_MESSAGE, PROP_ERROR_INVALID_VALUE, PROP_ERROR_SET_FAILED,
-        PROP_MSG_SETPROP2, PROP_SUCCESS,
+        PROP_SUCCESS,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
 
-    use crate::socket_service::tests::{socket_suffix_len, socket_test_dir};
+    // `in_child`/`run_in_child`: the tests that call `run`, and thus
+    // `init`, with their own dirs run in a child process of this binary.
+    use crate::socket_service::tests::{
+        in_child, run_in_child, socket_suffix_len, socket_test_dir, v1_frame, v2_frame,
+    };
+    use crate::test_support::TempDir;
 
     /// `ServiceOptions::new()`, plus an authorizer that allows every
     /// request on Android, where `run` requires one.
@@ -2021,17 +2056,16 @@ mod tests {
     /// child process.
     #[tokio::test]
     async fn run_reports_on_start_cause() {
-        let dir = socket_test_dir("rsprops_svc_run_err", socket_suffix_len("sockets"));
-        let _ = std::fs::remove_dir_all(&dir);
-        let socket_dir = dir.join("sockets");
+        let dir = run_dir("rsprops_svc_run_err");
+        let socket_dir = dir.0.join("sockets");
         std::fs::create_dir_all(&socket_dir).unwrap();
-        let missing = dir.join("missing_property_contexts");
+        let missing = dir.0.join("missing_property_contexts");
 
         let config = rsproperties::PropertyConfig::new()
-            .properties_dir(dir.clone())
+            .properties_dir(dir.0.clone())
             .socket_dir(socket_dir);
         let result = run(config, test_options().property_contexts_files([missing])).await;
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(dir);
 
         let err = match result {
             Ok(_) => panic!("run must fail for a missing property_contexts file"),
@@ -2054,34 +2088,6 @@ mod tests {
         );
     }
 
-    /// Env var that makes a re-executed test binary run the child half of
-    /// the test it names.
-    const CHILD_ENV: &str = "RSPROPS_SVC_LIB_CHILD";
-
-    /// Whether this process is the child started by [`run_in_child`] for
-    /// `test`.
-    fn is_child(test: &str) -> bool {
-        std::env::var(CHILD_ENV).is_ok_and(|v| v == test)
-    }
-
-    /// Runs `test` (its full path in this binary) in a new process of this
-    /// test binary, so it can call `run`, and thus `init`, with its own
-    /// dirs. Panics unless the child ran exactly that test and it passed.
-    fn run_in_child(test: &str) {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test, "--test-threads=1", "--nocapture"])
-            .env(CHILD_ENV, test)
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "child {test} failed ({}):\n{stdout}\n{}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
     /// Runs `body` on a fresh runtime and shuts the runtime down without
     /// waiting for blocking tasks: a failed assertion can leave the
     /// properties service blocked in `open` on the FIFO, and dropping the
@@ -2098,13 +2104,10 @@ mod tests {
         }
     }
 
-    /// Temp dir removed on drop.
-    struct TempDir(PathBuf);
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    /// An empty dir for a `run` whose socket dir is `<dir>/sockets`: under
+    /// the `sun_path` limit ([`socket_test_dir`]).
+    fn run_dir(label: &str) -> TempDir {
+        TempDir::at(socket_test_dir(label, socket_suffix_len("sockets")))
     }
 
     type RunResult = Result<ServiceHandle, StartupError>;
@@ -2119,22 +2122,14 @@ mod tests {
         stream: UnixStream,
     }
 
-    /// Starts `run` with a FIFO as its only `property_contexts` file: the
-    /// properties service blocks in `open` until [`release_fifo`] opens
-    /// the write end, so it cannot create the areas before that. Connects
-    /// to `property_service` once the socket service has bound it, sends
-    /// `debug.early.set=1`, and checks that no reply has arrived and that
-    /// `property_info` does not exist yet.
-    async fn send_request_while_init_blocked(
-        label: &str,
-        build_prop_files: Vec<PathBuf>,
-    ) -> EarlyRequest {
-        let dir = TempDir(socket_test_dir(
-            &format!("rsprops_svc_{label}"),
-            socket_suffix_len("sockets"),
-        ));
-        let _ = std::fs::remove_dir_all(&dir.0);
-        std::fs::create_dir_all(&dir.0).unwrap();
+    /// Starts `run` in `dir` with a FIFO as its only `property_contexts`
+    /// file: the properties service blocks in `open` until
+    /// [`release_fifo`] opens the write end, so it cannot create the areas
+    /// before that. Returns the FIFO, the socket dir and the `run` task.
+    fn start_blocked_run(
+        dir: &TempDir,
+        options: ServiceOptions,
+    ) -> (PathBuf, PathBuf, tokio::task::JoinHandle<RunResult>) {
         let fifo = dir.0.join("property_contexts.fifo");
         rustix::fs::mkfifoat(
             rustix::fs::CWD,
@@ -2146,18 +2141,18 @@ mod tests {
         let config = rsproperties::PropertyConfig::new()
             .properties_dir(dir.0.clone())
             .socket_dir(socket_dir.clone());
-        let run_task = tokio::spawn(run(
-            config,
-            test_options()
-                .property_contexts_files([fifo.clone()])
-                .build_prop_files(build_prop_files),
-        ));
+        let run_task = tokio::spawn(run(config, options.property_contexts_files([fifo.clone()])));
+        (fifo, socket_dir, run_task)
+    }
 
+    /// Connects to `property_service` in `socket_dir` once the socket
+    /// service has bound it; the properties service may still be starting.
+    async fn connect_when_bound(socket_dir: &Path) -> UnixStream {
         let socket = socket_dir.join(rsproperties::PROPERTY_SERVICE_SOCKET_NAME);
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut stream = loop {
+        loop {
             match UnixStream::connect(&socket).await {
-                Ok(stream) => break stream,
+                Ok(stream) => return stream,
                 Err(e) => {
                     assert!(
                         Instant::now() < deadline,
@@ -2167,16 +2162,25 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }
-        };
+        }
+    }
 
-        let (name, value) = ("debug.early.set", "1");
-        let mut frame = Vec::new();
-        frame.extend_from_slice(&PROP_MSG_SETPROP2.to_ne_bytes());
-        frame.extend_from_slice(&(name.len() as u32).to_ne_bytes());
-        frame.extend_from_slice(name.as_bytes());
-        frame.extend_from_slice(&(value.len() as u32).to_ne_bytes());
-        frame.extend_from_slice(value.as_bytes());
-        stream.write_all(&frame).await.unwrap();
+    /// [`start_blocked_run`], then connects to `property_service`, sends
+    /// `debug.early.set=1`, and checks that no reply has arrived and that
+    /// `property_info` does not exist yet.
+    async fn send_request_while_init_blocked(
+        label: &str,
+        build_prop_files: Vec<PathBuf>,
+    ) -> EarlyRequest {
+        let dir = run_dir(&format!("rsprops_svc_{label}"));
+        let (fifo, socket_dir, run_task) =
+            start_blocked_run(&dir, test_options().build_prop_files(build_prop_files));
+        let mut stream = connect_when_bound(&socket_dir).await;
+
+        stream
+            .write_all(&v2_frame("debug.early.set", "1"))
+            .await
+            .unwrap();
 
         // The properties service is still blocked on the FIFO, so nothing
         // may answer yet. (Not a timing assumption: no reply can exist
@@ -2246,7 +2250,7 @@ mod tests {
     #[test]
     fn set_before_areas_exist_is_applied_after_init() {
         const TEST: &str = "tests::set_before_areas_exist_is_applied_after_init";
-        if !is_child(TEST) {
+        if !in_child() {
             run_in_child(TEST);
             return;
         }
@@ -2277,7 +2281,7 @@ mod tests {
     #[test]
     fn set_before_failed_init_is_not_applied() {
         const TEST: &str = "tests::set_before_failed_init_is_not_applied";
-        if !is_child(TEST) {
+        if !in_child() {
             run_in_child(TEST);
             return;
         }
@@ -2317,17 +2321,12 @@ mod tests {
     #[test]
     fn properties_failure_returns_after_sockets_are_unlinked() {
         const TEST: &str = "tests::properties_failure_returns_after_sockets_are_unlinked";
-        if !is_child(TEST) {
+        if !in_child() {
             run_in_child(TEST);
             return;
         }
         block_on_child(async {
-            let dir = TempDir(socket_test_dir(
-                "rsprops_svc_prop_fail",
-                socket_suffix_len("sockets"),
-            ));
-            let _ = std::fs::remove_dir_all(&dir.0);
-            std::fs::create_dir_all(&dir.0).unwrap();
+            let dir = run_dir("rsprops_svc_prop_fail");
             let contexts = dir.0.join("property_contexts");
             std::fs::write(&contexts, "").unwrap();
             let socket_dir = dir.0.join("sockets");
@@ -2364,17 +2363,12 @@ mod tests {
     #[test]
     fn missing_persistent_dir_fails_before_properties_dir_changes() {
         const TEST: &str = "tests::missing_persistent_dir_fails_before_properties_dir_changes";
-        if !is_child(TEST) {
+        if !in_child() {
             run_in_child(TEST);
             return;
         }
         block_on_child(async {
-            let dir = TempDir(socket_test_dir(
-                "rsprops_svc_persist_nodir",
-                socket_suffix_len("sockets"),
-            ));
-            let _ = std::fs::remove_dir_all(&dir.0);
-            std::fs::create_dir_all(&dir.0).unwrap();
+            let dir = run_dir("rsprops_svc_persist_nodir");
             let socket_dir = dir.0.join("sockets");
             let config = rsproperties::PropertyConfig::new()
                 .properties_dir(dir.0.clone())
@@ -2406,22 +2400,15 @@ mod tests {
     /// reaches both. init applies a V1 set to the area.
     #[test]
     fn v1_set_is_refused_and_not_applied() {
-        use rsproperties::wire::{
-            PROP_ERROR_INVALID_CMD, PROP_MSG_SETPROP, PROP_NAME_MAX, PROP_VALUE_MAX,
-        };
+        use rsproperties::wire::PROP_ERROR_INVALID_CMD;
 
         const TEST: &str = "tests::v1_set_is_refused_and_not_applied";
-        if !is_child(TEST) {
+        if !in_child() {
             run_in_child(TEST);
             return;
         }
         block_on_child(async {
-            let dir = TempDir(socket_test_dir(
-                "rsprops_svc_persist_v1",
-                socket_suffix_len("sockets"),
-            ));
-            let _ = std::fs::remove_dir_all(&dir.0);
-            std::fs::create_dir_all(&dir.0).unwrap();
+            let dir = run_dir("rsprops_svc_persist_v1");
             let socket_dir = dir.0.join("sockets");
             let file = dir.0.join("persistent_properties");
             let config = rsproperties::PropertyConfig::new()
@@ -2436,12 +2423,7 @@ mod tests {
             let socket = socket_dir.join(rsproperties::PROPERTY_SERVICE_SOCKET_NAME);
 
             for name in ["persist.v1.name", "debug.v1.name"] {
-                let mut v1 = PROP_MSG_SETPROP.to_ne_bytes().to_vec();
-                for (field, len) in [(name, PROP_NAME_MAX), ("a", PROP_VALUE_MAX)] {
-                    let mut buf = vec![0u8; len];
-                    buf[..field.len()].copy_from_slice(field.as_bytes());
-                    v1.extend_from_slice(&buf);
-                }
+                let v1 = v1_frame(name, "a");
                 let mut stream = UnixStream::connect(&socket).await.unwrap();
                 stream.write_all(&v1).await.unwrap();
                 assert_eq!(
@@ -2451,12 +2433,7 @@ mod tests {
                 );
             }
 
-            let (name, value) = ("persist.v2.name", "b");
-            let mut v2 = PROP_MSG_SETPROP2.to_ne_bytes().to_vec();
-            v2.extend_from_slice(&(name.len() as u32).to_ne_bytes());
-            v2.extend_from_slice(name.as_bytes());
-            v2.extend_from_slice(&(value.len() as u32).to_ne_bytes());
-            v2.extend_from_slice(value.as_bytes());
+            let v2 = v2_frame("persist.v2.name", "b");
             let mut stream = UnixStream::connect(&socket).await.unwrap();
             stream.write_all(&v2).await.unwrap();
             assert_eq!(read_reply(&mut stream).await, Some(PROP_SUCCESS));
@@ -2512,17 +2489,12 @@ mod tests {
     #[test]
     fn service_handle_shutdown_join_and_drop() {
         const TEST: &str = "tests::service_handle_shutdown_join_and_drop";
-        if !is_child(TEST) {
+        if !in_child() {
             run_in_child(TEST);
             return;
         }
         block_on_child(async {
-            let dir = TempDir(socket_test_dir(
-                "rsprops_svc_handle",
-                socket_suffix_len("sockets"),
-            ));
-            let _ = std::fs::remove_dir_all(&dir.0);
-            std::fs::create_dir_all(&dir.0).unwrap();
+            let dir = run_dir("rsprops_svc_handle");
             let socket_dir = dir.0.join("sockets");
             let start = || {
                 run(
@@ -2601,19 +2573,14 @@ mod tests {
     #[test]
     fn ctl_request_read_after_shutdown_is_refused() {
         const TEST: &str = "tests::ctl_request_read_after_shutdown_is_refused";
-        if !is_child(TEST) {
+        if !in_child() {
             run_in_child(TEST);
             return;
         }
         block_on_child(async {
             use std::sync::atomic::{AtomicUsize, Ordering};
 
-            let dir = TempDir(socket_test_dir(
-                "rsprops_svc_ctl_stop",
-                socket_suffix_len("sockets"),
-            ));
-            let _ = std::fs::remove_dir_all(&dir.0);
-            std::fs::create_dir_all(&dir.0).unwrap();
+            let dir = run_dir("rsprops_svc_ctl_stop");
             let socket_dir = dir.0.join("sockets");
             let calls = Arc::new(AtomicUsize::new(0));
             let counter = calls.clone();
@@ -2630,12 +2597,7 @@ mod tests {
             .expect("run");
             let socket = socket_dir.join(rsproperties::PROPERTY_SERVICE_SOCKET_NAME);
 
-            let (name, value) = ("ctl.start", "some_service");
-            let mut frame = PROP_MSG_SETPROP2.to_ne_bytes().to_vec();
-            frame.extend_from_slice(&(name.len() as u32).to_ne_bytes());
-            frame.extend_from_slice(name.as_bytes());
-            frame.extend_from_slice(&(value.len() as u32).to_ne_bytes());
-            frame.extend_from_slice(value.as_bytes());
+            let frame = v2_frame("ctl.start", "some_service");
 
             // Connects first and sends nothing yet.
             let mut late = UnixStream::connect(&socket).await.unwrap();
@@ -2710,19 +2672,9 @@ mod tests {
         )
     }
 
-    /// A SETPROP2 frame for `name` = `value`.
-    fn set_frame(name: &str, value: &str) -> Vec<u8> {
-        let mut frame = PROP_MSG_SETPROP2.to_ne_bytes().to_vec();
-        frame.extend_from_slice(&(name.len() as u32).to_ne_bytes());
-        frame.extend_from_slice(name.as_bytes());
-        frame.extend_from_slice(&(value.len() as u32).to_ne_bytes());
-        frame.extend_from_slice(value.as_bytes());
-        frame
-    }
-
     /// A SETPROP2 frame for `ctl.start` = `some_service`.
     fn ctl_start_frame() -> Vec<u8> {
-        set_frame("ctl.start", "some_service")
+        v2_frame("ctl.start", "some_service")
     }
 
     /// A `sys.powerctl` set sent over the socket reaches the powerctl
@@ -2734,17 +2686,12 @@ mod tests {
     #[test]
     fn powerctl_set_reaches_the_handler_and_is_not_stored() {
         const TEST: &str = "tests::powerctl_set_reaches_the_handler_and_is_not_stored";
-        if !is_child(TEST) {
+        if !in_child() {
             run_in_child(TEST);
             return;
         }
         block_on_child(async {
-            let dir = TempDir(socket_test_dir(
-                "rsprops_svc_powerctl",
-                socket_suffix_len("sockets"),
-            ));
-            let _ = std::fs::remove_dir_all(&dir.0);
-            std::fs::create_dir_all(&dir.0).unwrap();
+            let dir = run_dir("rsprops_svc_powerctl");
             let socket_dir = dir.0.join("sockets");
             let (requests, mut power_requests) = tokio::sync::mpsc::unbounded_channel();
             let service = run(
@@ -2763,7 +2710,7 @@ mod tests {
                 let socket = socket.clone();
                 async move {
                     let mut stream = UnixStream::connect(&socket).await.unwrap();
-                    let frame = set_frame(POWERCTL_PROPERTY, value);
+                    let frame = v2_frame(POWERCTL_PROPERTY, value);
                     stream.write_all(&frame).await.unwrap();
                     read_reply(&mut stream).await
                 }
@@ -2800,10 +2747,7 @@ mod tests {
 
             // A write to a connection the service already closed fails
             // (`EPIPE`), which counts as no reply.
-            let reply = match late
-                .write_all(&set_frame(POWERCTL_PROPERTY, "reboot"))
-                .await
-            {
+            let reply = match late.write_all(&v2_frame(POWERCTL_PROPERTY, "reboot")).await {
                 Ok(()) => read_reply(&mut late).await,
                 Err(_) => None,
             };
@@ -2828,19 +2772,14 @@ mod tests {
     #[test]
     fn stop_handler_calls_answers_as_init_during_shutdown() {
         const TEST: &str = "tests::stop_handler_calls_answers_as_init_during_shutdown";
-        if !is_child(TEST) {
+        if !in_child() {
             run_in_child(TEST);
             return;
         }
         block_on_child(async {
             use std::sync::atomic::{AtomicUsize, Ordering};
 
-            let dir = TempDir(socket_test_dir(
-                "rsprops_svc_stop_calls",
-                socket_suffix_len("sockets"),
-            ));
-            let _ = std::fs::remove_dir_all(&dir.0);
-            std::fs::create_dir_all(&dir.0).unwrap();
+            let dir = run_dir("rsprops_svc_stop_calls");
             let socket_dir = dir.0.join("sockets");
             let control_calls = Arc::new(AtomicUsize::new(0));
             let powerctl_calls = Arc::new(AtomicUsize::new(0));
@@ -2867,7 +2806,7 @@ mod tests {
                 let socket = socket.clone();
                 async move {
                     let mut stream = UnixStream::connect(&socket).await.unwrap();
-                    stream.write_all(&set_frame(name, value)).await.unwrap();
+                    stream.write_all(&v2_frame(name, value)).await.unwrap();
                     read_reply(&mut stream).await
                 }
             };
@@ -2903,7 +2842,7 @@ mod tests {
 
             // A write to a connection the service already closed fails
             // (`EPIPE`), which counts as no reply.
-            let reply = match late.write_all(&set_frame("ctl.stop", "svc")).await {
+            let reply = match late.write_all(&v2_frame("ctl.stop", "svc")).await {
                 Ok(()) => read_reply(&mut late).await,
                 Err(_) => None,
             };
@@ -2934,19 +2873,14 @@ mod tests {
     #[test]
     fn powerctl_shutting_down_outcome_stops_handler_calls() {
         const TEST: &str = "tests::powerctl_shutting_down_outcome_stops_handler_calls";
-        if !is_child(TEST) {
+        if !in_child() {
             run_in_child(TEST);
             return;
         }
         block_on_child(async {
             use std::sync::atomic::{AtomicUsize, Ordering};
 
-            let dir = TempDir(socket_test_dir(
-                "rsprops_svc_powerctl_stop",
-                socket_suffix_len("sockets"),
-            ));
-            let _ = std::fs::remove_dir_all(&dir.0);
-            std::fs::create_dir_all(&dir.0).unwrap();
+            let dir = run_dir("rsprops_svc_powerctl_stop");
             let socket_dir = dir.0.join("sockets");
             let control_calls = Arc::new(AtomicUsize::new(0));
             let control_counter = control_calls.clone();
@@ -2975,7 +2909,7 @@ mod tests {
                 let socket = socket.clone();
                 async move {
                     let mut stream = UnixStream::connect(&socket).await.unwrap();
-                    stream.write_all(&set_frame(name, value)).await.unwrap();
+                    stream.write_all(&v2_frame(name, value)).await.unwrap();
                     read_reply(&mut stream).await
                 }
             };
@@ -3040,19 +2974,14 @@ mod tests {
     #[test]
     fn shutdown_waits_for_running_control_handler_call() {
         const TEST: &str = "tests::shutdown_waits_for_running_control_handler_call";
-        if !is_child(TEST) {
+        if !in_child() {
             run_in_child(TEST);
             return;
         }
         block_on_child(async {
             use std::sync::atomic::Ordering;
 
-            let dir = TempDir(socket_test_dir(
-                "rsprops_svc_ctl_wait",
-                socket_suffix_len("sockets"),
-            ));
-            let _ = std::fs::remove_dir_all(&dir.0);
-            std::fs::create_dir_all(&dir.0).unwrap();
+            let dir = run_dir("rsprops_svc_ctl_wait");
             let socket_dir = dir.0.join("sockets");
             let (handler, mut blocked) = blocking_handler();
             let service = run(
@@ -3132,53 +3061,22 @@ mod tests {
     )]
     fn failed_run_waits_for_running_control_handler_call() {
         const TEST: &str = "tests::failed_run_waits_for_running_control_handler_call";
-        if !is_child(TEST) {
+        if !in_child() {
             run_in_child(TEST);
             return;
         }
         block_on_child(async {
             use std::sync::atomic::Ordering;
 
-            let dir = TempDir(socket_test_dir(
-                "rsprops_svc_ctl_fail",
-                socket_suffix_len("sockets"),
-            ));
-            let _ = std::fs::remove_dir_all(&dir.0);
-            std::fs::create_dir_all(&dir.0).unwrap();
-            let fifo = dir.0.join("property_contexts.fifo");
-            rustix::fs::mkfifoat(
-                rustix::fs::CWD,
-                &fifo,
-                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-            )
-            .unwrap();
-            let socket_dir = dir.0.join("sockets");
+            let dir = run_dir("rsprops_svc_ctl_fail");
             let (handler, mut blocked) = blocking_handler();
-            let run_task = tokio::spawn(run(
-                rsproperties::PropertyConfig::new()
-                    .properties_dir(dir.0.clone())
-                    .socket_dir(socket_dir.clone()),
+            let (fifo, socket_dir, run_task) = start_blocked_run(
+                &dir,
                 test_options()
-                    .property_contexts_files([fifo.clone()])
                     .build_prop_files([dir.0.join("missing.prop")])
                     .control_handler(handler),
-            ));
-
-            let socket = socket_dir.join(rsproperties::PROPERTY_SERVICE_SOCKET_NAME);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let mut stream = loop {
-                match UnixStream::connect(&socket).await {
-                    Ok(stream) => break stream,
-                    Err(e) => {
-                        assert!(
-                            Instant::now() < deadline,
-                            "the socket service must accept connections while the properties \
-                             service is still starting: {e}"
-                        );
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                }
-            };
+            );
+            let mut stream = connect_when_bound(&socket_dir).await;
             stream.write_all(&ctl_start_frame()).await.unwrap();
             tokio::time::timeout(Duration::from_secs(10), blocked.entered.recv())
                 .await
@@ -3244,7 +3142,7 @@ mod tests {
     ) -> (UnixStream, ControlReply) {
         let mut stream = UnixStream::connect(socket).await.unwrap();
         stream
-            .write_all(&set_frame("ctl.start", target))
+            .write_all(&v2_frame("ctl.start", target))
             .await
             .unwrap();
         let (message, reply) = tokio::time::timeout(Duration::from_secs(10), passed.recv())
@@ -3262,19 +3160,14 @@ mod tests {
     #[test]
     fn unanswered_control_requests_hold_no_connection_slot() {
         const TEST: &str = "tests::unanswered_control_requests_hold_no_connection_slot";
-        if !is_child(TEST) {
+        if !in_child() {
             run_in_child(TEST);
             return;
         }
         block_on_child(async {
             const HELD: usize = crate::socket_service::MAX_CONCURRENT_CLIENTS + 1;
 
-            let dir = TempDir(socket_test_dir(
-                "rsprops_svc_ctl_held",
-                socket_suffix_len("sockets"),
-            ));
-            let _ = std::fs::remove_dir_all(&dir.0);
-            std::fs::create_dir_all(&dir.0).unwrap();
+            let dir = run_dir("rsprops_svc_ctl_held");
             let socket_dir = dir.0.join("sockets");
             let (handler, mut passed) = deferring_handler();
             let service = run(
@@ -3294,7 +3187,7 @@ mod tests {
 
             let mut stream = UnixStream::connect(&socket).await.unwrap();
             stream
-                .write_all(&set_frame("debug.while.held", "1"))
+                .write_all(&v2_frame("debug.while.held", "1"))
                 .await
                 .unwrap();
             assert_eq!(read_reply(&mut stream).await, Some(PROP_SUCCESS));
@@ -3323,7 +3216,7 @@ mod tests {
     async fn try_set(socket: &Path, name: &str) -> Option<i32> {
         let mut stream = UnixStream::connect(socket).await.unwrap();
         // A connection the service has closed already fails the write.
-        let _ = stream.write_all(&set_frame(name, "1")).await;
+        let _ = stream.write_all(&v2_frame(name, "1")).await;
         read_reply(&mut stream).await
     }
 
@@ -3346,8 +3239,6 @@ mod tests {
         dir: &TempDir,
         options: ServiceOptions,
     ) -> (ServiceHandle, PathBuf, PathBuf) {
-        let _ = std::fs::remove_dir_all(&dir.0);
-        std::fs::create_dir_all(&dir.0).unwrap();
         let socket_dir = dir.0.join("sockets");
         let mut options = options.max_connections_per_uid(2);
         options.count_every_uid = true;
@@ -3372,15 +3263,12 @@ mod tests {
     #[test]
     fn connections_beyond_the_uid_limit_are_closed() {
         const TEST: &str = "tests::connections_beyond_the_uid_limit_are_closed";
-        if !is_child(TEST) {
+        if !in_child() {
             run_in_child(TEST);
             return;
         }
         block_on_child(async {
-            let dir = TempDir(socket_test_dir(
-                "rsprops_svc_uid_limit",
-                socket_suffix_len("sockets"),
-            ));
+            let dir = run_dir("rsprops_svc_uid_limit");
             let (service, property, system) = service_with_uid_limit(&dir, test_options()).await;
 
             // Two connections that send nothing. The service accepts the
@@ -3414,15 +3302,12 @@ mod tests {
     #[test]
     fn unanswered_control_requests_count_toward_the_uid_limit() {
         const TEST: &str = "tests::unanswered_control_requests_count_toward_the_uid_limit";
-        if !is_child(TEST) {
+        if !in_child() {
             run_in_child(TEST);
             return;
         }
         block_on_child(async {
-            let dir = TempDir(socket_test_dir(
-                "rsprops_svc_uid_limit_ctl",
-                socket_suffix_len("sockets"),
-            ));
+            let dir = run_dir("rsprops_svc_uid_limit_ctl");
             let (handler, mut passed) = deferring_handler();
             let (service, property, _system) =
                 service_with_uid_limit(&dir, test_options().control_handler(handler)).await;
@@ -3450,17 +3335,12 @@ mod tests {
     #[test]
     fn reply_held_by_the_host_outlives_shutdown() {
         const TEST: &str = "tests::reply_held_by_the_host_outlives_shutdown";
-        if !is_child(TEST) {
+        if !in_child() {
             run_in_child(TEST);
             return;
         }
         block_on_child(async {
-            let dir = TempDir(socket_test_dir(
-                "rsprops_svc_ctl_late",
-                socket_suffix_len("sockets"),
-            ));
-            let _ = std::fs::remove_dir_all(&dir.0);
-            std::fs::create_dir_all(&dir.0).unwrap();
+            let dir = run_dir("rsprops_svc_ctl_late");
             let socket_dir = dir.0.join("sockets");
             let (handler, mut passed) = deferring_handler();
             let service = run(

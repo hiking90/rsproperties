@@ -185,9 +185,10 @@ impl PropertyInfo {
     /// is a copy, valid independent of later writes to the entry.
     ///
     /// Contract: the caller has decided the entry is short
-    /// (`!self.is_long_for(name)`; the sole callers,
-    /// `PropertyAreaMap::property_value_bytes` and the seqlock read loop,
-    /// both do). On a LONG entry this would misread the `LongProperty`
+    /// (`!self.is_long_for(name)`; the sole callers do:
+    /// `PropertyAreaMap::backup_and_apply_write`, which refuses an entry
+    /// whose own name is `ro.`, the only long entries \[R-UNION\], and the
+    /// seqlock read loop). On a LONG entry this would misread the `LongProperty`
     /// header bytes as value bytes — not UB (both variants are valid for
     /// every bit pattern, and long entries get no stores after publication
     /// \[R-UNION\]), but garbage. A corrupt trie reaches this case: a

@@ -14,15 +14,10 @@
 mod common;
 use common::init_test;
 
-async fn setup_test_env() {
-    let _ = env_logger::builder().is_test(true).try_init();
-    init_test().await;
-}
-
 /// Demonstrate the complete workflow for the new parsed property APIs
 #[tokio::test]
 async fn test_new_api_showcase() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // =================================
     // Part 1: Setting Properties
@@ -112,7 +107,7 @@ async fn test_new_api_showcase() -> anyhow::Result<()> {
 /// Demonstrate Android-style property usage patterns
 #[tokio::test]
 async fn test_android_style_usage() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Simulate loading properties from build.prop files
     rsproperties::set("ro.build.version.sdk", "34")?;
@@ -153,7 +148,7 @@ async fn test_android_style_usage() -> anyhow::Result<()> {
 /// Demonstrate type conversion capabilities
 #[tokio::test]
 async fn test_type_conversion_showcase() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Set a numeric value that can be interpreted as different types
     rsproperties::set("config.numeric_value", "42")?;
@@ -211,7 +206,7 @@ async fn test_type_conversion_showcase() -> anyhow::Result<()> {
 /// Demonstrate error handling and safe programming patterns
 #[tokio::test]
 async fn test_safe_programming_patterns() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Pattern 1: Safe parsing with defaults (never fails)
     let safe_timeout = rsproperties::get_or("config.timeout", 5000u32);
@@ -279,7 +274,7 @@ async fn test_safe_programming_patterns() -> anyhow::Result<()> {
 /// Performance and concurrent usage demonstration
 #[tokio::test]
 async fn test_performance_and_concurrency() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Concurrent property operations
     let handles: Vec<_> = (0..10)
@@ -350,7 +345,7 @@ async fn test_performance_and_concurrency() -> anyhow::Result<()> {
 /// Summary test showcasing all key features
 #[tokio::test]
 async fn test_complete_feature_summary() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     println!("🚀 Testing rsproperties new APIs - Complete Feature Summary");
 

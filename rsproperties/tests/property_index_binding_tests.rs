@@ -9,48 +9,22 @@
 
 #![cfg(all(feature = "builder", not(target_os = "android")))]
 
-use std::path::{Path, PathBuf};
+mod common;
 
+use std::path::Path;
 use std::time::Duration;
 
-use rsproperties::{
-    build_trie, AreaWriterLock, Error, MatchKeyword, PropertyConfig, PropertyIndex,
-    PropertyInfoEntry, SystemProperties,
-};
+use common::TempDir;
+use rsproperties::{Error, PropertyConfig, PropertyIndex, SystemProperties};
 
-struct Dir(PathBuf);
-
-impl Dir {
-    fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("rsprops_index_{tag}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        Self(dir)
-    }
+fn index_dir(tag: &str) -> TempDir {
+    TempDir::new(&format!("rsprops_index_{tag}"))
 }
 
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Writer on `dir` with one context, holding `test.x = 1`. Same layout for
-/// every directory, so indexes from different instances are
-/// interchangeable byte for byte.
+/// Writer on `dir` holding `test.x = 1`. Same layout for every directory,
+/// so indexes from different instances are interchangeable byte for byte.
 fn writer(dir: &Path) -> SystemProperties {
-    std::fs::create_dir_all(dir).unwrap();
-    let contexts = dir.join("property_contexts");
-    std::fs::write(&contexts, "test. u:object_r:test_prop:s0 prefix string\n").unwrap();
-    let (entries, errors) =
-        PropertyInfoEntry::parse_from_file(&contexts, MatchKeyword::Unchecked).unwrap();
-    assert!(errors.is_empty(), "{errors:?}");
-    let trie = build_trie(&entries, "u:object_r:default_prop:s0", "string").unwrap();
-
-    let lock = AreaWriterLock::acquire(dir).unwrap();
-    lock.publish_property_info(&trie, None).unwrap();
-    let mut props = SystemProperties::new_area_locked(lock).unwrap();
-    props.add("test.x", "1").unwrap();
-    props
+    common::writer(dir, "1")
 }
 
 /// `serial`/`wait` with an index from another instance fail with
@@ -66,10 +40,10 @@ fn assert_serial_and_wait_reject(props: &SystemProperties, foreign: PropertyInde
 
 #[test]
 fn foreign_index_from_other_directory_is_rejected() {
-    let dir_a = Dir::new("a");
-    let dir_b = Dir::new("b");
-    let a = writer(&dir_a.0);
-    let mut b = writer(&dir_b.0);
+    let dir_a = index_dir("a");
+    let dir_b = index_dir("b");
+    let a = writer(dir_a.path());
+    let mut b = writer(dir_b.path());
 
     let index_a = a.find("test.x").unwrap().expect("test.x in a");
     let err = b.update(index_a, "2").unwrap_err();
@@ -86,12 +60,12 @@ fn foreign_index_from_other_directory_is_rejected() {
 
 #[test]
 fn index_from_before_writer_restart_is_rejected() {
-    let dir = Dir::new("restart");
-    let old = writer(&dir.0);
+    let dir = index_dir("restart");
+    let old = writer(dir.path());
     let old_index = old.find("test.x").unwrap().unwrap();
     drop(old);
 
-    let mut new = writer(&dir.0);
+    let mut new = writer(dir.path());
     let err = new.update(old_index, "2").unwrap_err();
     assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
     assert_eq!(new.get("test.x").unwrap(), "1");
@@ -106,8 +80,8 @@ fn index_from_before_writer_restart_is_rejected() {
 fn index_equality_follows_entry_and_instance() {
     use std::collections::{HashMap, HashSet};
 
-    let dir = Dir::new("eq");
-    let mut w = writer(&dir.0);
+    let dir = index_dir("eq");
+    let mut w = writer(dir.path());
     w.add("test.y", "2").unwrap();
 
     let x = w.find("test.x").unwrap().unwrap();
@@ -139,8 +113,8 @@ fn index_equality_follows_entry_and_instance() {
 
     // Another instance with the same layout (see `writer`): the offsets of
     // its `test.x` are the same numbers, and the index is still unequal.
-    let other_dir = Dir::new("eq_other");
-    let other = writer(&other_dir.0);
+    let other_dir = index_dir("eq_other");
+    let other = writer(other_dir.path());
     let other_x = other.find("test.x").unwrap().unwrap();
     assert_ne!(x, other_x);
     assert!(!seen.contains(&other_x));
@@ -149,9 +123,9 @@ fn index_equality_follows_entry_and_instance() {
 /// The only test in this binary that initializes the global reader.
 #[test]
 fn global_reader_index_is_rejected_by_writer() {
-    let dir = Dir::new("global");
-    let mut w = writer(&dir.0);
-    rsproperties::init(PropertyConfig::new().properties_dir(&dir.0)).unwrap();
+    let dir = index_dir("global");
+    let mut w = writer(dir.path());
+    rsproperties::init(PropertyConfig::new().properties_dir(dir.path())).unwrap();
     let reader = rsproperties::system_properties().unwrap();
 
     let reader_index = reader.find("test.x").unwrap().unwrap();

@@ -12,14 +12,9 @@
 mod common;
 use common::init_test;
 
-async fn setup_test_env() {
-    let _ = env_logger::builder().is_test(true).try_init();
-    init_test().await;
-}
-
 #[tokio::test]
 async fn test_set_basic() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let prop_name = "test.set.basic";
     let prop_value = "test_string_value";
@@ -36,7 +31,7 @@ async fn test_set_basic() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_set_special_characters() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let prop_name = "test.set.special";
     let prop_value = "special!@#$%^&*()_+-={}[]|\\:;\"'<>?,./";
@@ -50,7 +45,7 @@ async fn test_set_special_characters() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_set_unicode() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let prop_name = "test.set.unicode";
     let prop_value = "안녕하세요 🌍 こんにちは Здравствуй";
@@ -64,7 +59,7 @@ async fn test_set_unicode() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_set_whitespace() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let test_cases = [
         ("test.set.spaces", "value with spaces"),
@@ -89,7 +84,7 @@ async fn test_set_whitespace() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_set_display_integers() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Test i8
     let prop_name = "test.set.i8";
@@ -152,7 +147,7 @@ async fn test_set_display_integers() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_set_display_negative_integers() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Test i8 min
     let prop_name = "test.set.neg_i8";
@@ -201,7 +196,7 @@ async fn test_set_display_negative_integers() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_set_display_floats() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Test f32
     let prop_name = "test.set.f32";
@@ -250,7 +245,7 @@ async fn test_set_display_floats() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_set_display_booleans() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let test_cases = [
         ("test.set.bool_true", true, "true"),
@@ -271,7 +266,7 @@ async fn test_set_display_booleans() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_set_display_strings() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let test_cases = [
         ("test.set.string", "plain_string".to_string()),
@@ -294,7 +289,7 @@ async fn test_set_display_strings() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_set_display_string_slices() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let test_cases = [
         ("test.set.str_slice", "string_slice_value"),
@@ -317,7 +312,7 @@ async fn test_set_display_string_slices() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_set_overwrite_existing() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let prop_name = "test.set.overwrite";
 
@@ -344,7 +339,7 @@ async fn test_set_overwrite_existing() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_set_multiple_properties() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let properties = [
         ("test.multi.int", "42"),
@@ -373,7 +368,7 @@ async fn test_set_multiple_properties() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_set_property_name_validation() {
-    setup_test_env().await;
+    init_test().await;
 
     // Test various property name patterns
     let valid_names = [
@@ -399,7 +394,7 @@ async fn test_set_property_name_validation() {
 
 #[tokio::test]
 async fn test_set_and_get_integration() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let prop_name = "test.integration.complete";
 
@@ -426,7 +421,7 @@ async fn test_set_and_get_integration() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_set_concurrent_properties() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Test setting properties concurrently (basic test). `set` and `get`
     // block, so each task gets a thread of the blocking pool (tasks
@@ -464,7 +459,7 @@ async fn test_set_concurrent_properties() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_set_real_world_android_properties() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     // Test setting properties that simulate real Android system properties
     let properties = [
@@ -494,7 +489,7 @@ async fn test_set_real_world_android_properties() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_set_error_handling() {
-    setup_test_env().await;
+    init_test().await;
 
     // Test edge cases for error handling
     let very_long_name = "a".repeat(1000);
@@ -527,7 +522,7 @@ async fn test_set_error_handling() {
 
 #[tokio::test]
 async fn test_set_consistency_between_set_and_set() -> anyhow::Result<()> {
-    setup_test_env().await;
+    init_test().await;
 
     let test_value = "consistent_test_value";
 

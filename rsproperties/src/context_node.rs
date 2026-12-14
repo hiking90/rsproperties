@@ -292,9 +292,8 @@ impl PropertyAreaMut<'_> {
     pub(crate) fn backup_and_apply_write(
         &mut self,
         pi_offset: EntryOffset,
-        backup: &[u8],
         value: &str,
     ) -> Result<()> {
-        self.0.backup_and_apply_write(pi_offset, backup, value)
+        self.0.backup_and_apply_write(pi_offset, value)
     }
 }

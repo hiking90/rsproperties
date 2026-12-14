@@ -648,12 +648,11 @@ fn open_prop_file(filename: &Path) -> Result<std::result::Result<File, u32>> {
     Ok(Ok(file))
 }
 
-#[cfg(test)]
+// Host only: the tests write fixture files under `temp_dir()`.
+#[cfg(all(test, not(target_os = "android")))]
 mod tests {
-    #[cfg(not(target_os = "android"))]
     use super::*;
 
-    #[cfg(not(target_os = "android"))]
     #[test]
     fn test_load_properties_from_file() {
         let tmp = TempDir::new("rsprops_fixture_test");
@@ -667,7 +666,6 @@ mod tests {
     }
 
     /// An unfiltered load that must read `path` itself.
-    #[cfg(not(target_os = "android"))]
     #[track_caller]
     fn load(path: &Path, properties: &mut HashMap<String, String>) {
         assert_eq!(
@@ -679,13 +677,11 @@ mod tests {
 
     /// Removes the directory when dropped, so a failing assert doesn't
     /// leave temp litter behind.
-    #[cfg(not(target_os = "android"))]
     use crate::test_support::FixtureDir as TempDir;
 
     /// `File::create` with mode 0644: under a umask such as 002 a plain
     /// `File::create` leaves the group-write bit, and the loader skips such
     /// files (`open_prop_file`).
-    #[cfg(not(target_os = "android"))]
     fn create_prop(path: &Path) -> std::io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
@@ -702,7 +698,6 @@ mod tests {
     /// trims the key's first byte, but that byte is never a space after
     /// the line-start trim, so `trim_end_matches` on the key gives the same
     /// result; a line of only whitespace is skipped by both.
-    #[cfg(not(target_os = "android"))]
     #[test]
     fn test_trim_is_c_isspace_only() {
         use std::io::Write;
@@ -742,7 +737,6 @@ mod tests {
     /// AOSP init opens prop files with `O_NOFOLLOW` (`ReadFile`): a
     /// symlink as the last component fails the open — an error for the
     /// root file, a skipped import (rest of the file still loaded).
-    #[cfg(not(target_os = "android"))]
     #[test]
     fn test_symlinked_prop_file_is_refused() {
         use std::io::Write;
@@ -778,7 +772,6 @@ mod tests {
     /// ("Skipping insecure file"). The root file is skipped with
     /// `Ok(SkippedWritable)`, which carries its permission bits; an import
     /// is skipped and the importing file still loads and reports `Loaded`.
-    #[cfg(not(target_os = "android"))]
     #[test]
     fn test_group_or_world_writable_prop_file_is_skipped() {
         use std::io::Write;
@@ -828,7 +821,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_os = "android"))]
     #[test]
     fn test_import_recursion_and_expansion() {
         use std::io::Write;
@@ -858,7 +850,6 @@ mod tests {
     /// legitimately re-applies with last-wins semantics. An earlier
     /// load-once visited set silently changed final values for real-world
     /// override patterns — this pins the re-apply behavior.
-    #[cfg(not(target_os = "android"))]
     #[test]
     fn test_duplicate_import_reapplies_last_wins() {
         use std::io::Write;
@@ -887,7 +878,6 @@ mod tests {
     /// it sees the trimmed name and value of every entry the loader's own
     /// checks let through (imported files included), and an entry it
     /// refuses neither enters the map nor replaces an earlier value.
-    #[cfg(not(target_os = "android"))]
     #[test]
     fn test_accept_is_called_per_entry_before_the_map_changes() {
         use std::io::Write;
@@ -957,7 +947,6 @@ mod tests {
         assert_eq!(seen, ["spaced.key"]);
     }
 
-    #[cfg(not(target_os = "android"))]
     #[test]
     fn test_expand_props_aosp_parity() {
         let mut props = HashMap::new();
@@ -994,7 +983,6 @@ mod tests {
     /// is `same_file`: init dropped it ("property 'debug.rsp.plain' doesn't
     /// exist"), because it looks the name up in the property area, where
     /// the file's entries are not stored yet.
-    #[cfg(not(target_os = "android"))]
     #[test]
     fn test_values_are_expanded_before_the_checks() {
         use std::io::Write;
@@ -1058,7 +1046,6 @@ mod tests {
 
     /// An expansion result longer than `MAX_LINE_LEN` fails, whichever
     /// part of the input pushes it over.
-    #[cfg(not(target_os = "android"))]
     #[test]
     fn test_expand_props_result_is_bounded() {
         let near = "a".repeat(MAX_LINE_LEN - 1);
@@ -1081,7 +1068,6 @@ mod tests {
     /// Expanded values are stored and later lines expand against them, so
     /// lines that each double a value must stop at the bound instead of
     /// growing it per line until the allocation aborts.
-    #[cfg(not(target_os = "android"))]
     #[test]
     fn test_chained_expansion_stops_at_the_line_bound() {
         use std::io::Write;
@@ -1106,7 +1092,6 @@ mod tests {
     /// bound apiece, so the total is bounded per pass instead: the pass
     /// aborts with `LimitExceeded` once the expanded values exceed
     /// `MAX_EXPANDED_BYTES`, counting the entries of imported files.
-    #[cfg(not(target_os = "android"))]
     #[test]
     fn test_expanded_values_are_bounded_per_pass() {
         use std::io::Write;
@@ -1150,7 +1135,6 @@ mod tests {
 
     /// AOSP `LoadProperties`: `import <path> <filter>` loads only the keys
     /// the filter selects from `<path>`.
-    #[cfg(not(target_os = "android"))]
     #[test]
     fn test_import_with_filter() {
         use std::io::Write;
@@ -1179,7 +1163,6 @@ mod tests {
         assert_eq!(properties.get("ro.other"), None);
     }
 
-    #[cfg(not(target_os = "android"))]
     #[test]
     fn test_read_bounded_line_truncates_giant_line() {
         let mut data = vec![b'x'; MAX_LINE_LEN + 100];
@@ -1202,7 +1185,6 @@ mod tests {
         assert_eq!(read, 0); // EOF
     }
 
-    #[cfg(not(target_os = "android"))]
     #[test]
     fn test_import_cycle_is_cut() {
         use std::io::Write;
@@ -1223,7 +1205,6 @@ mod tests {
 
     /// A filtered import of a file still on the import stack is applied,
     /// like AOSP: a filtered load follows no imports, so it is not a cycle.
-    #[cfg(not(target_os = "android"))]
     #[test]
     fn test_filtered_reimport_of_ancestor_is_applied() {
         use std::io::Write;

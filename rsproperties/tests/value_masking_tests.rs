@@ -15,11 +15,10 @@
 mod common;
 
 use std::fs::File;
-use std::io::Write;
-use std::path::Path;
 use std::sync::Mutex;
 
-use rsproperties::{build_trie, AreaWriterLock, MatchKeyword, PropertyInfoEntry, SystemProperties};
+use common::build_property_info;
+use rsproperties::SystemProperties;
 
 struct CaptureLogger {
     lines: Mutex<Vec<String>>,
@@ -43,28 +42,6 @@ impl log::Log for CaptureLogger {
 static LOGGER: CaptureLogger = CaptureLogger {
     lines: Mutex::new(Vec::new()),
 };
-
-fn build_property_info(dir: &Path) {
-    std::fs::create_dir_all(dir).unwrap();
-
-    let contexts_path = dir.join("property_contexts");
-    File::create(&contexts_path)
-        .unwrap()
-        .write_all(b"test. u:object_r:test_prop:s0 prefix string\n")
-        .unwrap();
-
-    let (entries, errors) =
-        PropertyInfoEntry::parse_from_file(&contexts_path, MatchKeyword::Unchecked).unwrap();
-    assert!(errors.is_empty(), "parse errors: {errors:?}");
-
-    let data = build_trie(&entries, "u:object_r:default_prop:s0", "string").unwrap();
-    // Mode 0444 whatever the umask; `File::create` under umask 002 makes
-    // a group-writable file that readers refuse.
-    AreaWriterLock::acquire(dir)
-        .unwrap()
-        .publish_property_info(&data, None)
-        .unwrap();
-}
 
 /// One logger per process; every test of this binary calls this first.
 fn install_logger() {

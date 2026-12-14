@@ -17,40 +17,12 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
-use rsproperties::{
-    build_trie, AreaWriterLock, Error, MatchKeyword, PropertyInfoEntry, SystemProperties,
-};
-
-fn trie_for(dir: &Path, contexts: &[u8]) -> Vec<u8> {
-    std::fs::create_dir_all(dir).unwrap();
-
-    let contexts_path = dir.join("property_contexts");
-    File::create(&contexts_path)
-        .unwrap()
-        .write_all(contexts)
-        .unwrap();
-
-    let (entries, errors) =
-        PropertyInfoEntry::parse_from_file(&contexts_path, MatchKeyword::Unchecked).unwrap();
-    assert!(errors.is_empty(), "parse errors: {errors:?}");
-
-    build_trie(&entries, "u:object_r:default_prop:s0", "string").unwrap()
-}
-
-fn build_property_info(dir: &Path) {
-    let data = trie_for(dir, b"test. u:object_r:test_prop:s0 prefix string\n");
-    // Mode 0444 whatever the umask; `File::create` under umask 002 makes
-    // a group-writable file that readers refuse.
-    AreaWriterLock::acquire(dir)
-        .unwrap()
-        .publish_property_info(&data, None)
-        .unwrap();
-}
+use common::{build_property_info, trie_for};
+use rsproperties::{AreaWriterLock, Error, SystemProperties};
 
 fn leftover_property_info_temps(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir)

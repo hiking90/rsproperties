@@ -295,15 +295,19 @@ pub(crate) mod test_support {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::{Path, PathBuf};
 
-    /// `temp_dir()/<tag>_<pid>`, removed on drop (panics included). The
-    /// guard holds the path before the dir is created, so nothing created
-    /// after `new` outlives a failing test. Tests of one binary share the
-    /// pid: `tag` must differ between tests that can run concurrently.
+    /// `temp_dir()/<tag>_<pid>`, empty when `new` returns and removed on
+    /// drop (panics included). The guard holds the path before the dir is
+    /// created, so nothing created after `new` outlives a failing test.
+    /// Tests of one binary share the pid: `tag` must differ between tests
+    /// that can run concurrently, across modules too (each module starts
+    /// its tags with its own prefix).
     pub(crate) struct FixtureDir(PathBuf);
 
     impl FixtureDir {
         pub(crate) fn new(tag: &str) -> Self {
             let guard = Self(std::env::temp_dir().join(format!("{tag}_{}", std::process::id())));
+            // A leftover of an earlier run whose pid this one reuses.
+            std::fs::remove_dir_all(&guard.0).ok();
             std::fs::create_dir_all(&guard.0).unwrap();
             guard
         }
@@ -442,13 +446,37 @@ pub use system_property_set::{
 /// property areas.
 pub const PROP_DIRNAME: &str = "/dev/__properties__";
 
-// System properties directory.
-static SYSTEM_PROPERTIES_DIR: OnceLock<PathBuf> = OnceLock::new();
+/// A process-wide directory, set once: by [`init`], or by its first use,
+/// which latches a default ([`Self::get_or_latch`]).
+pub(crate) struct LatchedDir(OnceLock<PathBuf>);
 
-/// Serializes every commit to the first-write-wins directory cells
-/// (`SYSTEM_PROPERTIES_DIR` here and `SOCKET_DIR` in `system_property_set`).
-/// `init` must make its pre-check + set atomic against both concurrent
-/// inits and the implicit env/default latch performed by the first call to
+impl LatchedDir {
+    const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    /// The directory, set to `default()` if neither [`init`] nor an
+    /// earlier call set it. Lock-free once set; the first call takes
+    /// `GLOBAL_DIRS_LOCK`, so the latch cannot slip between `init`'s
+    /// pre-check and its set.
+    pub(crate) fn get_or_latch(&self, default: impl FnOnce() -> PathBuf) -> &Path {
+        if let Some(dir) = self.0.get() {
+            return dir;
+        }
+        let _guard = lock_global_dirs();
+        self.0.get_or_init(default)
+    }
+}
+
+/// The properties directory ([`properties_dir`]).
+static SYSTEM_PROPERTIES_DIR: LatchedDir = LatchedDir::new();
+
+/// The property service socket directory ([`socket_dir`]).
+pub(crate) static SOCKET_DIR: LatchedDir = LatchedDir::new();
+
+/// Serializes every commit to the [`LatchedDir`] cells. `init` must make
+/// its pre-check + set atomic against both concurrent inits and the
+/// implicit env/default latch performed by the first call to
 /// `properties_dir()` / `socket_dir()` — otherwise a lost race after the
 /// pre-check leaves the globals half-applied with no way to roll back a
 /// committed `OnceLock`. Read fast paths (`OnceLock::get`) stay lock-free.
@@ -460,7 +488,7 @@ static GLOBAL_DIRS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Acquire `GLOBAL_DIRS_LOCK`, recovering from poison: the lock only guards
 /// the check-then-set ordering of `OnceLock` cells, each of which is
 /// internally consistent even if a holder panicked mid-sequence.
-pub(crate) fn lock_global_dirs() -> std::sync::MutexGuard<'static, ()> {
+fn lock_global_dirs() -> std::sync::MutexGuard<'static, ()> {
     GLOBAL_DIRS_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -520,39 +548,35 @@ pub fn init(config: PropertyConfig) -> Result<()> {
         properties_dir,
         socket_dir,
     } = config;
-    if let (Some(want), Some(have)) = (&properties_dir, SYSTEM_PROPERTIES_DIR.get()) {
-        if want != have {
-            return Err(dir_conflict("system properties directory", have, want));
+    let requested = [
+        (
+            "system properties directory",
+            &SYSTEM_PROPERTIES_DIR,
+            properties_dir,
+        ),
+        ("socket directory", &SOCKET_DIR, socket_dir),
+    ];
+    for (what, cell, want) in &requested {
+        if let (Some(want), Some(have)) = (want, cell.0.get()) {
+            if want != have {
+                return Err(Error::AlreadyInitialized(format!(
+                    "{what} is already {have:?} (set by an earlier init() or latched by its \
+                     first use), not {want:?}"
+                )));
+            }
         }
     }
-    if let (Some(want), Some(have)) = (&socket_dir, system_property_set::socket_dir_if_set()) {
-        if want != have {
-            return Err(dir_conflict("socket directory", have, want));
-        }
-    }
-
-    if let Some(dir) = properties_dir {
-        if SYSTEM_PROPERTIES_DIR.get().is_none() {
-            log::info!("Setting system properties directory to: {dir:?}");
-            // Unset under the lock above, so this `set` succeeds.
-            let _ = SYSTEM_PROPERTIES_DIR.set(dir);
-        }
-    }
-    if let Some(dir) = socket_dir {
-        if system_property_set::socket_dir_if_set().is_none() {
-            log::info!("Setting socket directory to: {dir:?}");
-            let set = system_property_set::set_socket_dir(dir);
-            debug_assert!(set, "socket dir was unset under GLOBAL_DIRS_LOCK");
+    for (what, cell, want) in requested {
+        if let Some(dir) = want {
+            if cell.0.get().is_none() {
+                log::info!("Setting {what} to: {dir:?}");
+                // Unset under the lock above, so this `set` succeeds.
+                let set = cell.0.set(dir);
+                debug_assert!(set.is_ok(), "{what} was unset under GLOBAL_DIRS_LOCK");
+            }
         }
     }
     Ok(())
-}
-
-fn dir_conflict(what: &str, have: &Path, want: &Path) -> Error {
-    Error::AlreadyInitialized(format!(
-        "{what} is already {have:?} (set by an earlier init() or latched by its first use), \
-         not {want:?}"
-    ))
 }
 
 /// Get the system properties directory.
@@ -564,18 +588,10 @@ fn dir_conflict(what: &str, have: &Path, want: &Path) -> Error {
 /// properties directory decides which mmap'd files this process trusts,
 /// so it is configured only through code ([`init`]).
 pub fn properties_dir() -> &'static Path {
-    // Lock-free once initialized; the first call takes `GLOBAL_DIRS_LOCK` so
-    // the default-latch cannot slip between `init`'s pre-check and set.
-    if let Some(dir) = SYSTEM_PROPERTIES_DIR.get() {
-        return dir.as_path();
-    }
-    let _guard = lock_global_dirs();
-    SYSTEM_PROPERTIES_DIR
-        .get_or_init(|| {
-            log::info!("Using default properties directory: {PROP_DIRNAME}");
-            PathBuf::from(PROP_DIRNAME)
-        })
-        .as_path()
+    SYSTEM_PROPERTIES_DIR.get_or_latch(|| {
+        log::info!("Using default properties directory: {PROP_DIRNAME}");
+        PathBuf::from(PROP_DIRNAME)
+    })
 }
 
 /// The global instance, or `None` until it has been created. Never

@@ -704,8 +704,7 @@ mod tests {
     /// context, and it does not match as an exact entry would.
     #[test]
     fn checked_two_token_line_resolves_as_prefix() {
-        use crate::property_info_parser::PropertyInfoArea;
-        use zerocopy::IntoBytes;
+        use crate::PropertyInfoTrie;
 
         const DEFAULT: &str = "u:object_r:default_prop:s0";
         const TWO: &str = "u:object_r:two_prop:s0";
@@ -732,15 +731,8 @@ mod tests {
         assert_eq!(entries.len(), 3);
 
         let bytes = build_trie(&entries, DEFAULT, "string").unwrap();
-        // The area reads `u32`s in place; a `Vec<u8>` is not aligned for it.
-        let mut words = vec![0u32; bytes.len().div_ceil(4)];
-        words.as_mut_bytes()[..bytes.len()].copy_from_slice(&bytes);
-        let area = PropertyInfoArea::new(&words.as_bytes()[..bytes.len()]);
-        let context_of = |name: &str| {
-            let (index, _) = area.get_property_info_indexes(name);
-            let offset = area.context_offset(index as usize).unwrap();
-            area.cstr(offset).unwrap().to_str().unwrap()
-        };
+        let trie = PropertyInfoTrie::new(&bytes).unwrap();
+        let context_of = |name: &str| trie.context(name).unwrap().unwrap().to_owned();
 
         assert_eq!(context_of("ro.two.a"), TWO);
         assert_eq!(context_of("ro.two.a.b"), TWO);

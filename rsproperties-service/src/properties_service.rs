@@ -48,16 +48,6 @@ pub(crate) struct PropertiesService {
     persistent: Option<PersistentStore>,
 }
 
-/// Wrap any error implementing the standard `Error` trait into an
-/// `io::Error` preserving the source chain. The previous `e.to_string()`
-/// flattening lost `Error::source()` and made anyhow/backtrace useless.
-fn io_other<E>(e: E) -> std::io::Error
-where
-    E: Into<Box<dyn std::error::Error + Send + Sync>>,
-{
-    std::io::Error::other(e)
-}
-
 /// Synchronous initialisation: parses property_contexts files, builds the
 /// trie, loads build.prop files, publishes the trie as `property_info`
 /// under `lock` (with the SELinux context `property_info_label` when
@@ -87,15 +77,16 @@ fn init_system_properties_sync(
     let mut property_infos = Vec::new();
     for file in property_contexts_files {
         let (mut property_info, errors) =
-            PropertyInfoEntry::parse_from_file(&file, MatchKeyword::Unchecked).map_err(io_other)?;
+            PropertyInfoEntry::parse_from_file(&file, MatchKeyword::Unchecked)
+                .map_err(std::io::Error::other)?;
         if !errors.is_empty() {
             log::error!("{errors:?}");
         }
         property_infos.append(&mut property_info);
     }
 
-    let data: Vec<u8> =
-        build_trie(&property_infos, "u:object_r:build_prop:s0", "string").map_err(io_other)?;
+    let data: Vec<u8> = build_trie(&property_infos, "u:object_r:build_prop:s0", "string")
+        .map_err(std::io::Error::other)?;
 
     // `load_properties_from_file_with` only accepts `&mut HashMap` (other
     // callers depend on that signature). Re-collect into a `BTreeMap`
@@ -110,7 +101,7 @@ fn init_system_properties_sync(
     // until every input file has been read. The value is not logged
     // (value-masking policy, see `PropertyMessage`'s Debug); the loader
     // logs the file and line of the entry it drops.
-    let trie = PropertyInfoTrie::new(&data).map_err(io_other)?;
+    let trie = PropertyInfoTrie::new(&data).map_err(std::io::Error::other)?;
     let mut matches_type = |key: &str, value: &str| match trie.property_type(key) {
         Ok(Some(property_type)) if !check_type(property_type, value) => {
             log::error!("build.prop entry {key:?}: value does not match type {property_type:?}");
@@ -129,7 +120,7 @@ fn init_system_properties_sync(
             &mut properties_unordered,
             &mut matches_type,
         )
-        .map_err(io_other)?
+        .map_err(std::io::Error::other)?
         {
             PropFileOutcome::Loaded => {}
             // Startup continues, as AOSP init does after `ReadFile`
@@ -174,8 +165,9 @@ fn init_system_properties_sync(
         ));
     }
     lock.publish_property_info(&data, property_info_label)
-        .map_err(io_other)?;
-    let mut system_properties = SystemProperties::new_area_locked(lock).map_err(io_other)?;
+        .map_err(std::io::Error::other)?;
+    let mut system_properties =
+        SystemProperties::new_area_locked(lock).map_err(std::io::Error::other)?;
     // `new_area_locked` starts from a freshly-created, empty area and the
     // BTreeMap keys are unique, so every key is new — `add` alone covers
     // the loop. (The previous `find → update` branch was unreachable; had
@@ -381,7 +373,7 @@ impl Actor for PropertiesService {
             Ok::<_, std::io::Error>((system_properties, persistent, trie))
         })
         .await
-        .map_err(io_other)??;
+        .map_err(std::io::Error::other)??;
 
         // After every step that can fail: an early return above drops the
         // sender without a value. An ordinary or `sys.powerctl` set that
@@ -518,23 +510,7 @@ mod tests {
     /// Mode of the published `property_info`, matching AOSP init.
     const PROPERTY_INFO_MODE: u32 = 0o444;
 
-    /// Per-test directory under the system temp dir, removed on drop.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("{label}_{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_support::TempDir;
 
     /// [`init_system_properties_sync`] with the writer lock of `dir`, taken
     /// first as `run` does.
@@ -543,7 +519,7 @@ mod tests {
         build_prop_files: Vec<PathBuf>,
         dir: &Path,
     ) -> std::io::Result<SystemProperties> {
-        let lock = AreaWriterLock::acquire(dir).map_err(io_other)?;
+        let lock = AreaWriterLock::acquire(dir).map_err(std::io::Error::other)?;
         init_system_properties_sync(property_contexts_files, build_prop_files, dir, lock, None)
             .map(|(system_properties, _trie)| system_properties)
     }

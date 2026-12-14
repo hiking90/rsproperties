@@ -55,7 +55,6 @@ fn parse_double(value: &str) -> bool {
     let Ok(parsed) = s.parse::<f64>() else {
         return false;
     };
-    let unsigned = s.trim_start_matches(['+', '-']).to_ascii_lowercase();
     // Overflow (ERANGE) and a literal `inf` both fail: libbase bounds the
     // result to [lowest(), max()]. NaN passes those comparisons.
     if parsed.is_infinite() {
@@ -70,7 +69,7 @@ fn parse_double(value: &str) -> bool {
     // Underflow to zero: ERANGE as well. A zero result from a mantissa
     // with a non-zero digit is such an underflow.
     if parsed == 0.0 {
-        let mantissa = unsigned.split(['e', 'E']).next().unwrap_or("");
+        let mantissa = s.split(['e', 'E']).next().unwrap_or("");
         if mantissa.bytes().any(|b| (b'1'..=b'9').contains(&b)) {
             return false;
         }

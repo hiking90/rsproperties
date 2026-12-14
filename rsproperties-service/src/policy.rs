@@ -33,6 +33,13 @@ pub struct Subjects {
     gids: Vec<u32>,
 }
 
+/// Appends `id` unless `ids` holds it.
+fn push_unique(ids: &mut Vec<u32>, id: u32) {
+    if !ids.contains(&id) {
+        ids.push(id);
+    }
+}
+
 impl Subjects {
     /// No sender. Add some with [`uid`](Self::uid) and [`gid`](Self::gid);
     /// a rule with none allows nobody, which closes a name that a wider
@@ -51,18 +58,14 @@ impl Subjects {
 
     /// Also the senders with this effective uid.
     pub fn uid(mut self, uid: u32) -> Self {
-        if !self.uids.contains(&uid) {
-            self.uids.push(uid);
-        }
+        push_unique(&mut self.uids, uid);
         self
     }
 
     /// Also the senders with this effective gid or with this group among
     /// their supplementary groups.
     pub fn gid(mut self, gid: u32) -> Self {
-        if !self.gids.contains(&gid) {
-            self.gids.push(gid);
-        }
+        push_unique(&mut self.gids, gid);
         self
     }
 
@@ -70,14 +73,10 @@ impl Subjects {
     fn merge(&mut self, other: Subjects) {
         self.anyone |= other.anyone;
         for uid in other.uids {
-            if !self.uids.contains(&uid) {
-                self.uids.push(uid);
-            }
+            push_unique(&mut self.uids, uid);
         }
         for gid in other.gids {
-            if !self.gids.contains(&gid) {
-                self.gids.push(gid);
-            }
+            push_unique(&mut self.gids, gid);
         }
     }
 
@@ -255,9 +254,7 @@ impl AccessPolicy {
     /// Nothing is trusted unless it is named here: neither
     /// uid 0 nor the service's own uid.
     pub fn trust_uid(mut self, uid: u32) -> Self {
-        if !self.trusted_uids.contains(&uid) {
-            self.trusted_uids.push(uid);
-        }
+        push_unique(&mut self.trusted_uids, uid);
         self
     }
 

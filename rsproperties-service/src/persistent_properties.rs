@@ -63,6 +63,21 @@ use log::{error, info, warn};
 /// not validated as UTF-8 by init's C++ parser either).
 pub(crate) type Record = (Vec<u8>, Vec<u8>);
 
+/// Sets the value of the record named `name` in `records`, or appends one.
+/// Returns whether the name was there.
+fn upsert(records: &mut Vec<Record>, name: Vec<u8>, value: Vec<u8>) -> bool {
+    match records.iter_mut().find(|(n, _)| *n == name) {
+        Some(entry) => {
+            entry.1 = value;
+            true
+        }
+        None => {
+            records.push((name, value));
+            false
+        }
+    }
+}
+
 const PERSIST_PREFIX: &[u8] = b"persist.";
 const NEXT_BOOT_PREFIX: &[u8] = b"next_boot.";
 
@@ -208,13 +223,7 @@ impl PersistentStore {
         let mut merged: Vec<Record> = Vec::with_capacity(self.records.len());
         let mut changed = false;
         for (name, value) in self.records.drain(..) {
-            match merged.iter_mut().find(|(n, _)| *n == name) {
-                Some(entry) => {
-                    entry.1 = value;
-                    changed = true;
-                }
-                None => merged.push((name, value)),
-            }
+            changed |= upsert(&mut merged, name, value);
         }
         if changed {
             warn!("Merged duplicate records in {:?}", self.path);
@@ -234,10 +243,7 @@ impl PersistentStore {
             if name.starts_with(NEXT_BOOT_PREFIX) {
                 name.drain(..NEXT_BOOT_PREFIX.len());
                 // Last staged value wins, like init's map assignment.
-                match staged.iter_mut().find(|(n, _)| *n == name) {
-                    Some(entry) => entry.1 = value,
-                    None => staged.push((name, value)),
-                }
+                upsert(&mut staged, name, value);
             } else {
                 kept.push((name, value));
             }
@@ -346,10 +352,7 @@ impl PersistentStore {
                         let ours = std::mem::replace(&mut self.records, file_records);
                         self.merge_duplicates();
                         for (name, value) in ours {
-                            match self.records.iter_mut().find(|(n, _)| *n == name) {
-                                Some(entry) => entry.1 = value,
-                                None => self.records.push((name, value)),
-                            }
+                            upsert(&mut self.records, name, value);
                         }
                         info!("Read {:?} again and merged its records", self.path);
                     }
@@ -732,22 +735,7 @@ mod tests {
         assert_eq!(decode(&[]).unwrap(), Vec::<Record>::new());
     }
 
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("{label}_{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_support::TempDir;
 
     #[test]
     fn load_applies_staged_next_boot_records() {
