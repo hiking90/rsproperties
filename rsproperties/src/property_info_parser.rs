@@ -629,12 +629,6 @@ impl<'a> PropertyInfoArea<'a> {
                     continue;
                 }
             };
-            // `namelen` first, as `check_prefix_match` uses it: an entry of
-            // another length cannot be equal, so its name is not scanned
-            // and validated.
-            if exact_match.namelen as usize != remaining_name.len() {
-                continue;
-            }
             let Some(exact_match_name) = entry_name_str(exact_match.name(self), "Exact match", i)
             else {
                 continue;

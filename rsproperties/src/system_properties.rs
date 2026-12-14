@@ -1043,8 +1043,12 @@ impl SystemProperties {
     /// [`Self::update`]) for create-or-update semantics.
     #[cfg(feature = "builder")]
     pub fn add(&mut self, name: &str, value: &str) -> Result<()> {
-        // The value length (only `ro.` names may exceed PROP_VALUE_MAX) is
-        // checked by `PropertyAreaMap::add`, with the name.
+        // Only `ro.` names may exceed PROP_VALUE_MAX. Checked before the
+        // area lookup so the value-length error takes precedence over the
+        // lookup's errors (CHANGELOG 0.7.0); `PropertyAreaMap::add` checks
+        // it again so the area refuses a long value whatever its caller
+        // checked.
+        crate::wire::validate_value_len(name, value).inspect_err(|e| log::error!("{e}"))?;
         let mut res = self
             .contexts
             .prop_area_mut_for_name(name)
@@ -1715,6 +1719,26 @@ mod long_flag_tests {
             );
         }
         assert_eq!(fx.sp.get("debug.rsp.w").unwrap(), "1");
+    }
+
+    /// `add` checks the value length before the area lookup: a too-long
+    /// non-`ro.` value through a read-only instance is `InvalidArgument`,
+    /// not the lookup's `PermissionDenied` (CHANGELOG 0.7.0).
+    #[test]
+    fn add_value_length_error_precedes_lookup_error() {
+        let fx = Fixture::new("reader_long");
+        let mut reader = SystemProperties::open(fx.dir()).unwrap();
+        let long = "x".repeat(PROP_VALUE_MAX);
+        for result in [
+            reader.add("debug.rsp.long", &long),
+            reader.set("debug.rsp.long", &long),
+        ] {
+            let err = result.unwrap_err();
+            assert!(
+                matches!(err.root_cause(), Error::InvalidArgument(_)),
+                "{err:?}"
+            );
+        }
     }
 
     #[test]
